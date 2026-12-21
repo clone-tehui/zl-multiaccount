@@ -1339,7 +1339,7 @@ async function handleRequest(req, res) {
 
   if (req.method === 'GET' && url.pathname === '/api/state') {
     const principal = getRequiredAuth(req);
-    const originalState = store.read();
+    const originalState = store.readGlobal();
     const portalState = portalStore.read();
     const selectedAccountId = currentRequestAccountId();
     const state = projectRequestAccount(originalState, selectedAccountId);
@@ -2473,7 +2473,7 @@ function openEventStream(req, res) {
   const accountId = currentRequestAccountId();
   const client = { res, principal, req, accountId };
   res.write('retry: 3000\n\n');
-  res.write(`event: snapshot\ndata: ${JSON.stringify(buildScopedView(projectRequestAccount(store.read(), accountId), principal, portalStore.read()))}\n\n`);
+  res.write(`event: snapshot\ndata: ${JSON.stringify(buildScopedView(projectRequestAccount(store.readGlobal(), accountId), principal, portalStore.read()))}\n\n`);
   clients.add(client);
   const heartbeat = setInterval(() => {
     try {

@@ -1654,32 +1654,50 @@ export class ZaloWebProvider {
     if (accountId && String(requestAccountContext.getStore()?.accountId || '') !== String(accountId)) return runWithAccount(accountId, () => this.startKeepAlive(accountId, api));
     const key = String(accountId || this.store.read().activeAccountId || '');
     if (!api || this.keepAliveTimers.has(key)) return;
+    let busy = false;
+    const isCurrent = () => this.keepAliveTimers.get(key) === timer && this.accountClients.get(key)?.api === api;
     const timer = setInterval(async () => {
-      const currentApi = this.accountClients.get(key)?.api || api;
-      if (!currentApi) return;
+      if (busy || !isCurrent()) return;
+      busy = true;
       try {
-        await currentApi.keepAlive();
-        if (this.keepAliveFailures.get(key)) this.keepAliveFailures.delete(key);
+        let failure;
+        try { await api.keepAlive(); } catch (error) { failure = error; }
+        if (!isCurrent()) return;
+        const failures = (this.keepAliveFailures.get(key) || 0) + 1;
+        if (failure) {
+          this.keepAliveFailures.set(key, failures);
+          const code = failure.cause?.code || failure.code || '';
+          const transient = /^(EAI_AGAIN|ENOTFOUND|ECONNRESET|ETIMEDOUT|ECONNREFUSED|ENETUNREACH|EHOSTUNREACH|EPIPE|UND_ERR_.*TIMEOUT|UND_ERR_SOCKET)$/.test(code)
+            || failure.message === 'fetch failed' || failure.name === 'TimeoutError';
+          console.warn('[zalo-user-server] keepAlive failed', key, failures, transient ? 'network' : 'session');
+          if (failures < KEEPALIVE_FAIL_THRESHOLD) return;
+          if (!transient) return this.handleConnectionLoss(failure, 'reconnect_failed', key);
+          // Keep the live listener and timer. A failed HTTP probe does not invalidate the session.
+        } else {
+          this.keepAliveFailures.delete(key);
+          if (failures > 1) console.info('[zalo-user-server] keepAlive recovered', key);
+        }
+        const status = failure ? 'reconnect_failed' : 'connected';
+        const error = failure ? 'Mạng gián đoạn. Đang tự thử lại mỗi phút.' : null;
+        // This heartbeat needs only the two status fields. Do not materialize message history.
+        const globalState = this.store.readGlobal?.();
+        const before = globalState || this.store.read();
+        const sessionStatus = globalState
+          ? globalState.accountStateById?.[key]?.session?.status
+          : before.session?.status;
+        if (!before.accounts[key] || (before.accounts[key].status === status &&
+            ((!globalState && String(before.activeAccountId) !== key) || sessionStatus === status))) return;
         this.store.update((state) => {
-          if (state.accounts[key] && state.accounts[key].status !== 'connected') {
-            state.accounts[key].status = 'connected';
-            state.accounts[key].error = null;
-            state.accounts[key].updatedAt = new Date().toISOString();
-          }
-          if (String(state.activeAccountId || '') === key && state.session.status !== 'connected') {
-            state.session.status = 'connected';
-            state.session.error = null;
-            state.session.updatedAt = new Date().toISOString();
-          }
+          const patch = {status, error, updatedAt: new Date().toISOString()};
+          if (state.accounts[key]) Object.assign(state.accounts[key], patch);
+          if (String(state.activeAccountId) === key) Object.assign(state.session, patch);
           return state;
         });
+        this.emit('session.updated', {accountId: key, status, error});
       } catch (error) {
-        const failures = Number(this.keepAliveFailures.get(key) || 0) + 1;
-        this.keepAliveFailures.set(key, failures);
-        console.error('[zalo-user-server] keepAlive failed', key, failures, error?.message || error);
-        if (failures >= KEEPALIVE_FAIL_THRESHOLD) {
-          this.handleConnectionLoss(error, 'reconnect_failed', key);
-        }
+        console.error('[zalo-user-server] keepAlive state update failed', error?.name);
+      } finally {
+        busy = false;
       }
     }, 60_000);
     this.keepAliveTimers.set(key, timer);

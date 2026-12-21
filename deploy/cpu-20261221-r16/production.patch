@@ -1,0 +1,53 @@
+--- a/src/lib/store.js
++++ b/src/lib/store.js
+@@ -391,5 +391,5 @@
+   write(nextState) {
+     persistActiveAccountSnapshot(nextState);
+-    const payload = JSON.stringify(nextState, null, 2);
++    const payload = JSON.stringify(nextState);
+     const tempPath = `${this.filePath}.tmp-${process.pid}`;
+     fs.writeFileSync(tempPath, payload);
+@@ -418,5 +418,9 @@
+       state.accountStateById[accountId] = buildAccountSnapshotFromGlobal(next, accountId);
+     }
+-    applyAccountSnapshotToGlobal(state, getAccountScopedState(state, state.activeAccountId) || createEmptyAccountState());
++    // applyAccountSnapshotToGlobal already clones each mirrored field.
++    const active = String(state.activeAccountId || '').trim();
++    const bucket = active && state.accountStateById?.[active];
++    applyAccountSnapshotToGlobal(state, bucket && typeof bucket === 'object'
++      ? sanitizeAccountSnapshot(active, bucket) : createEmptyAccountState());
+     this.write(state);
+     return projectAccountState(state, accountId);
+--- a/src/server.js
++++ b/src/server.js
+@@ -1446,5 +1446,5 @@
+   if (req.method === 'GET' && url.pathname === '/api/state') {
+     const principal = getRequiredAuth(req);
+-    const originalState = store.read();
++    const originalState = store.readGlobal();
+     const portalState = portalStore.read();
+     const selectedAccountId = currentRequestAccountId();
+@@ -2650,5 +2650,5 @@
+   const client = { res, principal, req, accountId };
+   res.write('retry: 3000\n\n');
+-  res.write(`event: snapshot\ndata: ${JSON.stringify(buildScopedView(projectRequestAccount(store.read(), accountId), principal, portalStore.read()))}\n\n`);
++  res.write(`event: snapshot\ndata: ${JSON.stringify(buildScopedView(projectRequestAccount(store.readGlobal(), accountId), principal, portalStore.read()))}\n\n`);
+   clients.add(client);
+   const heartbeat = setInterval(() => {
+--- a/src/providers/zalo-web-provider.js
++++ b/src/providers/zalo-web-provider.js
+@@ -1797,7 +1797,12 @@
+         const status = failure ? 'reconnect_failed' : 'connected';
+         const error = failure ? 'Mạng gián đoạn. Đang tự thử lại mỗi phút.' : null;
+-        const before = this.store.read();
++        // This heartbeat needs only the two status fields. Do not materialize message history.
++        const globalState = this.store.readGlobal?.();
++        const before = globalState || this.store.read();
++        const sessionStatus = globalState
++          ? globalState.accountStateById?.[key]?.session?.status
++          : before.session?.status;
+         if (!before.accounts[key] || (before.accounts[key].status === status &&
+-            (String(before.activeAccountId) !== key || before.session.status === status))) return;
++            ((!globalState && String(before.activeAccountId) !== key) || sessionStatus === status))) return;
+         this.store.update((state) => {
+           const patch = {status, error, updatedAt: new Date().toISOString()};

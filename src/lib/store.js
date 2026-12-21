@@ -355,7 +355,14 @@ export class JsonStore {
   read() {
     const state = this.readGlobal();
     const context = requestAccountContext.getStore();
-    return context ? projectAccountState(state, context.accountId) : state;
+    if (!context) return state;
+    const accountId = String(context.accountId || '');
+    const revision = getStateRevision(state);
+    const cached = context.accountReadCache;
+    if (cached?.source === state && cached.revision === revision && cached.accountId === accountId) return cached.view;
+    const view = projectAccountState(state, accountId);
+    context.accountReadCache = { source: state, revision, accountId, view };
+    return view;
   }
 
   readGlobal() {
@@ -383,7 +390,7 @@ export class JsonStore {
 
   write(nextState) {
     persistActiveAccountSnapshot(nextState);
-    const payload = JSON.stringify(nextState, null, 2);
+    const payload = JSON.stringify(nextState);
     const tempPath = `${this.filePath}.tmp-${process.pid}`;
     fs.writeFileSync(tempPath, payload);
     fs.renameSync(tempPath, this.filePath);
@@ -410,7 +417,11 @@ export class JsonStore {
     if (accountId && state.accounts?.[accountId]) {
       state.accountStateById[accountId] = buildAccountSnapshotFromGlobal(next, accountId);
     }
-    applyAccountSnapshotToGlobal(state, getAccountScopedState(state, state.activeAccountId) || createEmptyAccountState());
+    // applyAccountSnapshotToGlobal already clones each mirrored field.
+    const active = String(state.activeAccountId || '').trim();
+    const bucket = active && state.accountStateById?.[active];
+    applyAccountSnapshotToGlobal(state, bucket && typeof bucket === 'object'
+      ? sanitizeAccountSnapshot(active, bucket) : createEmptyAccountState());
     this.write(state);
     return projectAccountState(state, accountId);
   }
@@ -712,7 +723,7 @@ export function buildView(state) {
 }
 
 function hasRecentThreadActivity(thread, recentCutoffIso) {
-  return Boolean(thread?.lastMessageAt) && String(thread.lastMessageAt) >= String(recentCutoffIso);
+  return [thread?.lastMessageAt, thread?.openedAt].some(value => Boolean(value) && String(value) >= String(recentCutoffIso));
 }
 
 function normalizeAiAutomationLogs(input = []) {
