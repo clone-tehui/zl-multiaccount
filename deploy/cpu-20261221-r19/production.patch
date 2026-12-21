@@ -1,0 +1,103 @@
+--- a/src/lib/store.js
++++ b/src/lib/store.js
+@@ -401,3 +401,3 @@
+       this.pendingDelivery = batch;
+-      batch.saved = new Promise((resolve, reject) => setImmediate(() => {
++      batch.saved = new Promise((resolve, reject) => setTimeout(() => {
+         this.pendingDelivery = null;
+@@ -409,3 +409,3 @@
+         } catch (failure) { reject(failure); }
+-      }));
++      }, 150));
+     }
+--- a/src/providers/zalo-web-provider.js
++++ b/src/providers/zalo-web-provider.js
+@@ -108,2 +108,52 @@
+
++  // Only synchronous metadata mutations share a commit. Each event still
++  // receives its own completion and emits its own notification and webhook.
++  async queueMetadata(key, mutate) {
++    if (requestAccountContext.getStore()?.accountId !== key || !this.store.commitScopedChange) {
++      return this.updateAccountState(key, mutate);
++    }
++    this.pendingMetadata ??= new Map();
++    let batch = this.pendingMetadata.get(key);
++    if (!batch) {
++      batch = [];
++      this.pendingMetadata.set(key, batch);
++      setTimeout(() => {
++        if (this.pendingMetadata.get(key) === batch) this.flushMetadata(key);
++      }, 60);
++    }
++    return new Promise((resolve, reject) => {
++      batch.push({ mutate, resolve, reject });
++      if (batch.length >= 64) this.flushMetadata(key);
++    });
++  }
++
++  flushMetadata(key) {
++    const batch = this.pendingMetadata?.get(key);
++    if (!batch) return;
++    this.pendingMetadata.delete(key);
++    // commitScopedChange works on a detached snapshot. If an individual
++    // mutation throws, split the batch to isolate it. Never retry disk errors.
++    const commit = entries => {
++      let invalid = false;
++      try {
++        const result = this.store.commitScopedChange(key, draft => {
++          try {
++            for (const item of entries) draft = item.mutate(draft) || draft;
++            return draft;
++          } catch (error) { invalid = true; throw error; }
++        });
++        for (const item of entries) item.resolve(result);
++      } catch (error) {
++        if (invalid && entries.length > 1) {
++          const mid = entries.length >> 1;
++          commit(entries.slice(0, mid));
++          commit(entries.slice(mid));
++        } else {
++          for (const item of entries) item.reject(error);
++        }
++      }
++    };
++    commit(batch);
++  }
++
+   updateAccountState(accountId, mutator) {
+@@ -111,2 +161,5 @@
+     const key = String(accountId || this.store.read().activeAccountId || '');
++    // Drain older metadata under its own account before any provider write,
++    // including unscoped callbacks. runWithAccount runs this commit synchronously.
++    if (this.pendingMetadata?.has(key)) runWithAccount(key, () => this.flushMetadata(key));
+     if (this.store.commitScopedChange && requestAccountContext.getStore()?.accountId === key) {
+@@ -1587,3 +1640,3 @@
+     };
+-    const { nextState, isActive } = this.updateAccountState(targetAccountId, (draft) => {
++    const { nextState, isActive } = await this.queueMetadata(targetAccountId, (draft) => {
+       const messages = draft.messages[threadId] || [];
+@@ -1606,3 +1659,3 @@
+     let matchedMessageId = '';
+-    const { nextState, isActive } = this.updateAccountState(targetAccountId, (draft) => {
++    const { nextState, isActive } = await this.queueMetadata(targetAccountId, (draft) => {
+       const messages = draft.messages[threadId] || [];
+@@ -1633,3 +1686,3 @@
+     const type = Number(event.type);
+-    const accountState = this.scopedRead(targetAccountId);
++    const accountState = this.store.readGlobal?.()?.accountStateById?.[targetAccountId] || this.scopedRead(targetAccountId);
+     const ownId = String(accountState?.session?.account?.id || this.store.read().accounts?.[targetAccountId]?.userId || '');
+@@ -1647,3 +1700,3 @@
+
+-    const { nextState, isActive } = this.updateAccountState(targetAccountId, (draft) => {
++    const { nextState, isActive } = await this.queueMetadata(targetAccountId, (draft) => {
+       if (!counterpartId) return draft;
+@@ -1716,3 +1769,3 @@
+
+-    return this.updateAccountState(targetAccountId, (draft) => {
++    return await this.queueMetadata(targetAccountId, (draft) => {
+       const currentMems = group?.currentMems || eventData.updateMembers || [];
+@@ -1742,3 +1795,3 @@
+     const targetAccountId = String(accountId || this.store.read().activeAccountId || '');
+-    const state = this.scopedRead(targetAccountId);
++    const state = this.store.readGlobal?.()?.accountStateById?.[targetAccountId] || this.scopedRead(targetAccountId);
+     if (state?.threads?.[threadId]) return;

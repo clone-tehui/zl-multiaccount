@@ -67,9 +67,62 @@ export class ZaloWebProvider {
     return getAccountScopedState(state, accountId);
   }
 
+  // Only synchronous metadata mutations share a commit. Each event still
+  // receives its own completion and emits its own notification and webhook.
+  async queueMetadata(key, mutate) {
+    if (requestAccountContext.getStore()?.accountId !== key || !this.store.commitScopedChange) {
+      return this.updateAccountState(key, mutate);
+    }
+    this.pendingMetadata ??= new Map();
+    let batch = this.pendingMetadata.get(key);
+    if (!batch) {
+      batch = [];
+      this.pendingMetadata.set(key, batch);
+      setTimeout(() => {
+        if (this.pendingMetadata.get(key) === batch) this.flushMetadata(key);
+      }, 60);
+    }
+    return new Promise((resolve, reject) => {
+      batch.push({ mutate, resolve, reject });
+      if (batch.length >= 64) this.flushMetadata(key);
+    });
+  }
+
+  flushMetadata(key) {
+    const batch = this.pendingMetadata?.get(key);
+    if (!batch) return;
+    this.pendingMetadata.delete(key);
+    // commitScopedChange works on a detached snapshot. If an individual
+    // mutation throws, split the batch to isolate it. Never retry disk errors.
+    const commit = entries => {
+      let invalid = false;
+      try {
+        const result = this.store.commitScopedChange(key, draft => {
+          try {
+            for (const item of entries) draft = item.mutate(draft) || draft;
+            return draft;
+          } catch (error) { invalid = true; throw error; }
+        });
+        for (const item of entries) item.resolve(result);
+      } catch (error) {
+        if (invalid && entries.length > 1) {
+          const mid = entries.length >> 1;
+          commit(entries.slice(0, mid));
+          commit(entries.slice(mid));
+        } else {
+          for (const item of entries) item.reject(error);
+        }
+      }
+    };
+    commit(batch);
+  }
+
   updateAccountState(accountId, mutator) {
     let nextSnapshot = null;
     const key = String(accountId || this.store.read().activeAccountId || '');
+    // Drain older metadata under its own account before any provider write,
+    // including unscoped callbacks. runWithAccount runs this commit synchronously.
+    if (this.pendingMetadata?.has(key)) runWithAccount(key, () => this.flushMetadata(key));
     if (this.store.commitScopedChange && requestAccountContext.getStore()?.accountId === key) {
       const state = this.store.readGlobal();
       if (state.accounts?.[key] && state.accountStateById?.[key]) {
@@ -1476,7 +1529,7 @@ export class ZaloWebProvider {
       at: new Date(Number(reaction?.data?.ts || Date.now())).toISOString(),
       self: Boolean(reaction?.isSelf)
     };
-    const { nextState, isActive } = this.updateAccountState(targetAccountId, (draft) => {
+    const { nextState, isActive } = await this.queueMetadata(targetAccountId, (draft) => {
       const messages = draft.messages[threadId] || [];
       const found = messages.find((item) => String(item?.raw?.msgId || '') === msgId || String(item?.raw?.cliMsgId || '') === cliMsgId || String(item.id || '') === msgId);
       if (!found) return draft;
@@ -1495,7 +1548,7 @@ export class ZaloWebProvider {
     const cliMsgId = String(event?.data?.cliMsgId || event?.data?.content?.cliMsgId || '');
     if (!threadId || (!msgId && !cliMsgId)) return;
     let matchedMessageId = '';
-    const { nextState, isActive } = this.updateAccountState(targetAccountId, (draft) => {
+    const { nextState, isActive } = await this.queueMetadata(targetAccountId, (draft) => {
       const messages = draft.messages[threadId] || [];
       const found = messages.find((item) => String(item?.raw?.msgId || '') === msgId || String(item?.raw?.cliMsgId || '') === cliMsgId || String(item.id || '') === msgId || String(item.id || '') === cliMsgId);
       if (!found) return draft;
@@ -1522,7 +1575,7 @@ export class ZaloWebProvider {
     if (!event) return;
     const targetAccountId = String(accountId || this.store.read().activeAccountId || '');
     const type = Number(event.type);
-    const accountState = this.scopedRead(targetAccountId);
+    const accountState = this.store.readGlobal?.()?.accountStateById?.[targetAccountId] || this.scopedRead(targetAccountId);
     const ownId = String(accountState?.session?.account?.id || this.store.read().accounts?.[targetAccountId]?.userId || '');
     const counterpartId = resolveFriendEventUserId(event, ownId);
     let profile = null;
@@ -1536,7 +1589,7 @@ export class ZaloWebProvider {
       }
     }
 
-    const { nextState, isActive } = this.updateAccountState(targetAccountId, (draft) => {
+    const { nextState, isActive } = await this.queueMetadata(targetAccountId, (draft) => {
       if (!counterpartId) return draft;
       const baseProfile = profile ? normalizeUser(profile, profile.isFr ? 'friend' : 'stranger', counterpartId) : {};
       const existing = draft.contacts[counterpartId] || {};
@@ -1601,7 +1654,7 @@ export class ZaloWebProvider {
       });
     }
 
-    return this.updateAccountState(targetAccountId, (draft) => {
+    return await this.queueMetadata(targetAccountId, (draft) => {
       const currentMems = group?.currentMems || eventData.updateMembers || [];
       for (const memberId of memberIds) {
         const fallbackMember = currentMems.find((item) => String(item?.id || '') === String(memberId)) || { id: memberId };
@@ -1627,7 +1680,7 @@ export class ZaloWebProvider {
 
   async ensureThreadMetadata({ threadId, senderId, isGroup }, accountId = null) {
     const targetAccountId = String(accountId || this.store.read().activeAccountId || '');
-    const state = this.scopedRead(targetAccountId);
+    const state = this.store.readGlobal?.()?.accountStateById?.[targetAccountId] || this.scopedRead(targetAccountId);
     if (state?.threads?.[threadId]) return;
     const api = this.getAccountApi(targetAccountId);
     if (!api) return;

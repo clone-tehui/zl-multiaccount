@@ -1,0 +1,14 @@
+{
+  "from": "sha256:e0b8bdc8960413fc3f242ab3f89232af68f4cc67e3f8a63230b2697f744ab531",
+  "id": "sha256:b3b95ac5697b3e1ff9ef20b925be1059f17e39adca82cdfb6f4358c98f34f276",
+  "hashes": {
+    "src/lib/store.js": "b5567483b37b8ba954c377335ab6e9af6aca49f604e799f546aeaa7f07a6480e",
+    "src/server.js": "2c053c3a22310e1b94546d6be95885e5d7f159bb039cc9a6670d0b863bc830ec",
+    "src/providers/zalo-web-provider.js": "06fb6092795fd476c9f2c3ace6d6561be34e174449e94d398e2333d08d993453"
+  },
+  "input": {
+    "src/lib/store.js": "e8680b4724298976690b4cc7b5f2af4d7733e17f7d9ba657c539a4c505be2c98",
+    "src/server.js": "2c053c3a22310e1b94546d6be95885e5d7f159bb039cc9a6670d0b863bc830ec",
+    "src/providers/zalo-web-provider.js": "ebeeeef333f431660ba4d0acc362e8ffeaa8059be93fc3127df92bb4d5ab2536"
+  }
+}

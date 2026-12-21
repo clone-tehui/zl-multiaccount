@@ -399,7 +399,7 @@ export class JsonStore {
     if (!this.pendingDelivery) {
       const batch = { fields: {} };
       this.pendingDelivery = batch;
-      batch.saved = new Promise((resolve, reject) => setImmediate(() => {
+      batch.saved = new Promise((resolve, reject) => setTimeout(() => {
         this.pendingDelivery = null;
         try {
           const current = this.readGlobal();
@@ -407,7 +407,7 @@ export class JsonStore {
           this.persistState({ ...current, integration: { ...current.integration, ...batch.fields } });
           resolve();
         } catch (failure) { reject(failure); }
-      }));
+      }, 150));
     }
     const batch = this.pendingDelivery;
     if (error === null) batch.fields.lastDeliveryAt = new Date().toISOString();
