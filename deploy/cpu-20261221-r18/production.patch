@@ -1,0 +1,71 @@
+--- a/src/lib/store.js
++++ b/src/lib/store.js
+@@ -417,2 +417,22 @@
+
++  // Account mutations already clone and sanitize the target bucket and mirror
++  // it when active. Avoid projecting, rebuilding and persisting it twice.
++  commitScopedChange(key, mutate) {
++    const scope = requestAccountContext.getStore();
++    const current = this.readGlobal();
++    if (!key || scope?.accountId !== key || !Object.hasOwn(current.accounts, key) ||
++        !Object.hasOwn(current.accountStateById, key) || this.cachedStatKey == null) {
++      throw new Error('Invalid scoped change');
++    }
++    const draft = { ...current, accountStateById: { ...current.accountStateById } };
++    const nextSnapshot = updateAccountScopedState(draft, key, mutate);
++    if (key === draft.activeAccountId && draft.session?.account?.id === key) {
++      draft.accountStateById[key].session.updatedAt = new Date().toISOString();
++    }
++    this.persistState(draft);
++    const nextState = projectAccountState(draft, key);
++    scope.accountReadCache = { source: draft, revision: getStateRevision(draft), accountId: key, view: nextState };
++    return { nextState, nextSnapshot, isActive: true };
++  }
++
+   persistState(nextState) {
+--- a/src/providers/zalo-web-provider.js
++++ b/src/providers/zalo-web-provider.js
+@@ -101,2 +101,9 @@
+
++  scopedRead(accountId) {
++    const state = this.store.read();
++    if (requestAccountContext.getStore()?.accountId === accountId &&
++        state.activeAccountId === accountId && state.accountStateById?.[accountId]) return state;
++    return getAccountScopedState(state, accountId);
++  }
++
+   updateAccountState(accountId, mutator) {
+@@ -104,2 +111,8 @@
+     const key = String(accountId || this.store.read().activeAccountId || '');
++    if (this.store.commitScopedChange && requestAccountContext.getStore()?.accountId === key) {
++      const state = this.store.readGlobal();
++      if (state.accounts?.[key] && state.accountStateById?.[key]) {
++        return this.store.commitScopedChange(key, mutator);
++      }
++    }
+     const nextState = this.store.update((state) => {
+@@ -1492,3 +1505,3 @@
+     const targetAccountId = String(accountId || this.store.read().activeAccountId || '');
+-    const accountState = getAccountScopedState(this.store.read(), targetAccountId);
++    const accountState = this.scopedRead(targetAccountId);
+     const ownId = accountState?.session?.account?.id || this.store.read().accounts?.[targetAccountId]?.userId || null;
+@@ -1513,3 +1526,3 @@
+     // A profile lookup failure must not discard an authenticated inbound message.
+-    if (!getAccountScopedState(this.store.read(), targetAccountId)?.threads?.[threadId]) {
++    if (!this.scopedRead(targetAccountId)?.threads?.[threadId]) {
+       this.updateAccountState(targetAccountId, (draft) => {
+@@ -1620,3 +1633,3 @@
+     const type = Number(event.type);
+-    const accountState = getAccountScopedState(this.store.read(), targetAccountId);
++    const accountState = this.scopedRead(targetAccountId);
+     const ownId = String(accountState?.session?.account?.id || this.store.read().accounts?.[targetAccountId]?.userId || '');
+@@ -1729,3 +1742,3 @@
+     const targetAccountId = String(accountId || this.store.read().activeAccountId || '');
+-    const state = getAccountScopedState(this.store.read(), targetAccountId);
++    const state = this.scopedRead(targetAccountId);
+     if (state?.threads?.[threadId]) return;
+@@ -1746,3 +1759,3 @@
+     if (!targetId) return;
+-    const state = getAccountScopedState(this.store.read(), targetAccountId);
++    const state = this.scopedRead(targetAccountId);
+     if (state?.threads?.[targetId]) return { created: false };

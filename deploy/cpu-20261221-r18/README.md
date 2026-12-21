@@ -1,0 +1,1 @@
+Apply production.patch to /app on the exact base in manifest.json. Verify file digests before and after. Run node - z test < bench.cjs inside an isolated disposable container with /tmp tmpfs, no mounts and network disabled. Compare output digest with base. Run scripts/test-account-isolation.mjs on both images. Scoped writes require a known account and matching context.

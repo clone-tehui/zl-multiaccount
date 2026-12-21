@@ -415,6 +415,26 @@ export class JsonStore {
     return batch.saved;
   }
 
+  // Account mutations already clone and sanitize the target bucket and mirror
+  // it when active. Avoid projecting, rebuilding and persisting it twice.
+  commitScopedChange(key, mutate) {
+    const scope = requestAccountContext.getStore();
+    const current = this.readGlobal();
+    if (!key || scope?.accountId !== key || !Object.hasOwn(current.accounts, key) ||
+        !Object.hasOwn(current.accountStateById, key) || this.cachedStatKey == null) {
+      throw new Error('Invalid scoped change');
+    }
+    const draft = { ...current, accountStateById: { ...current.accountStateById } };
+    const nextSnapshot = updateAccountScopedState(draft, key, mutate);
+    if (key === draft.activeAccountId && draft.session?.account?.id === key) {
+      draft.accountStateById[key].session.updatedAt = new Date().toISOString();
+    }
+    this.persistState(draft);
+    const nextState = projectAccountState(draft, key);
+    scope.accountReadCache = { source: draft, revision: getStateRevision(draft), accountId: key, view: nextState };
+    return { nextState, nextSnapshot, isActive: true };
+  }
+
   persistState(nextState) {
     const payload = JSON.stringify(nextState);
     const tempPath = `${this.filePath}.tmp-${process.pid}`;

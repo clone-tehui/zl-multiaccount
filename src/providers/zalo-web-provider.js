@@ -60,9 +60,22 @@ export class ZaloWebProvider {
     return activeKey ? this.accountClients.get(activeKey)?.api || null : null;
   }
 
+  scopedRead(accountId) {
+    const state = this.store.read();
+    if (requestAccountContext.getStore()?.accountId === accountId &&
+        state.activeAccountId === accountId && state.accountStateById?.[accountId]) return state;
+    return getAccountScopedState(state, accountId);
+  }
+
   updateAccountState(accountId, mutator) {
     let nextSnapshot = null;
     const key = String(accountId || this.store.read().activeAccountId || '');
+    if (this.store.commitScopedChange && requestAccountContext.getStore()?.accountId === key) {
+      const state = this.store.readGlobal();
+      if (state.accounts?.[key] && state.accountStateById?.[key]) {
+        return this.store.commitScopedChange(key, mutator);
+      }
+    }
     const nextState = this.store.update((state) => {
       nextSnapshot = updateAccountScopedState(state, key, mutator);
       return state;
@@ -1391,7 +1404,7 @@ export class ZaloWebProvider {
 
   async ingestIncomingMessage(message, accountId = null) {
     const targetAccountId = String(accountId || this.store.read().activeAccountId || '');
-    const accountState = getAccountScopedState(this.store.read(), targetAccountId);
+    const accountState = this.scopedRead(targetAccountId);
     const ownId = accountState?.session?.account?.id || this.store.read().accounts?.[targetAccountId]?.userId || null;
     const isGroup = message.type === ThreadType.Group;
     const senderId = String(message.data.uidFrom);
@@ -1509,7 +1522,7 @@ export class ZaloWebProvider {
     if (!event) return;
     const targetAccountId = String(accountId || this.store.read().activeAccountId || '');
     const type = Number(event.type);
-    const accountState = getAccountScopedState(this.store.read(), targetAccountId);
+    const accountState = this.scopedRead(targetAccountId);
     const ownId = String(accountState?.session?.account?.id || this.store.read().accounts?.[targetAccountId]?.userId || '');
     const counterpartId = resolveFriendEventUserId(event, ownId);
     let profile = null;
@@ -1614,7 +1627,7 @@ export class ZaloWebProvider {
 
   async ensureThreadMetadata({ threadId, senderId, isGroup }, accountId = null) {
     const targetAccountId = String(accountId || this.store.read().activeAccountId || '');
-    const state = getAccountScopedState(this.store.read(), targetAccountId);
+    const state = this.scopedRead(targetAccountId);
     if (state?.threads?.[threadId]) return;
     const api = this.getAccountApi(targetAccountId);
     if (!api) return;
@@ -1631,7 +1644,7 @@ export class ZaloWebProvider {
     const targetAccountId = String(accountId || this.store.read().activeAccountId || '');
     const targetId = String(userId || '').trim();
     if (!targetId) return;
-    const state = getAccountScopedState(this.store.read(), targetAccountId);
+    const state = this.scopedRead(targetAccountId);
     if (state?.threads?.[targetId]) return;
     const api = this.getAccountApi(targetAccountId);
     if (!api) return;
