@@ -390,6 +390,32 @@ export class JsonStore {
 
   write(nextState) {
     persistActiveAccountSnapshot(nextState);
+    return this.persistState(nextState);
+  }
+
+  // These two global receipt fields are last-value metadata. Never combine
+  // deliveries or messages. Resolve each caller only after atomic rename.
+  recordDelivery(error) {
+    if (!this.pendingDelivery) {
+      const batch = { fields: {} };
+      this.pendingDelivery = batch;
+      batch.saved = new Promise((resolve, reject) => setImmediate(() => {
+        this.pendingDelivery = null;
+        try {
+          const current = this.readGlobal();
+          if (this.cachedStatKey == null) throw new Error('Cannot read state for delivery receipt');
+          this.persistState({ ...current, integration: { ...current.integration, ...batch.fields } });
+          resolve();
+        } catch (failure) { reject(failure); }
+      }));
+    }
+    const batch = this.pendingDelivery;
+    if (error === null) batch.fields.lastDeliveryAt = new Date().toISOString();
+    batch.fields.lastDeliveryError = error;
+    return batch.saved;
+  }
+
+  persistState(nextState) {
     const payload = JSON.stringify(nextState);
     const tempPath = `${this.filePath}.tmp-${process.pid}`;
     fs.writeFileSync(tempPath, payload);

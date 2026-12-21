@@ -1,0 +1,76 @@
+--- a/src/lib/store.js
++++ b/src/lib/store.js
+@@ -392,2 +392,28 @@
+     persistActiveAccountSnapshot(nextState);
++    return this.persistState(nextState);
++  }
++
++  // These two global receipt fields are last-value metadata. Never combine
++  // deliveries or messages. Resolve each caller only after atomic rename.
++  recordDelivery(error) {
++    if (!this.pendingDelivery) {
++      const batch = { fields: {} };
++      this.pendingDelivery = batch;
++      batch.saved = new Promise((resolve, reject) => setImmediate(() => {
++        this.pendingDelivery = null;
++        try {
++          const current = this.readGlobal();
++          if (this.cachedStatKey == null) throw new Error('Cannot read state for delivery receipt');
++          this.persistState({ ...current, integration: { ...current.integration, ...batch.fields } });
++          resolve();
++        } catch (failure) { reject(failure); }
++      }));
++    }
++    const batch = this.pendingDelivery;
++    if (error === null) batch.fields.lastDeliveryAt = new Date().toISOString();
++    batch.fields.lastDeliveryError = error;
++    return batch.saved;
++  }
++
++  persistState(nextState) {
+     const payload = JSON.stringify(nextState);
+--- a/src/providers/zalo-web-provider.js
++++ b/src/providers/zalo-web-provider.js
+@@ -1061,2 +1061,10 @@
+           const ingest = () => runWithAccount(accountId, () => handler.call(this, payload, accountId));
++          // Spread a burst of non-message events over event-loop turns. Never
++          // block delivery of the next event on a slow external HTTP request.
++          if (eventName !== 'message') {
++            const turn = (this.ingressTurn || Promise.resolve()).then(() => new Promise(resolve => setImmediate(resolve)));
++            this.ingressTurn = turn;
++            await turn;
++            if (this.ingressTurn === turn) this.ingressTurn = null;
++          }
+           const result = eventName === 'message' ? await this.queueRealtimeIngress(accountId, ingest) : await ingest();
+@@ -1501,3 +1509,3 @@
+     const counterpartId = !isGroup && ownId && senderId === String(ownId) ? threadId : senderId;
+-    const existingMessages = getAccountScopedState(this.store.read(), targetAccountId)?.messages?.[threadId] || [];
++    const existingMessages = accountState?.messages?.[threadId] || [];
+     if (existingMessages.some((item) => String(item.id) === String(message.data.msgId || message.data.cliMsgId))) return { duplicate: true };
+@@ -2022,3 +2030,3 @@
+   async deliverWebhookEvent(eventName, payload, accountId) {
+-    const state = this.store.read();
++    const state = this.store.readGlobal?.() || this.store.read();
+     const integration = state.integration || {};
+@@ -2035,3 +2043,3 @@
+     }
+-    const thread = getAccountScopedState(state, accountId)?.threads?.[String(normalizedPayload?.threadId || payload?.threadId || '')];
++    const thread = state.accountStateById?.[String(accountId).trim()]?.threads?.[String(normalizedPayload?.threadId || payload?.threadId || '')];
+     return this.sendWebhookBody(appendAiChat(body, thread), integration);
+@@ -2067,3 +2075,4 @@
+       if (!res.ok) throw new Error(`Webhook n8n trả HTTP ${res.status}`);
+-      this.store.update((draft) => {
++      if (this.store.recordDelivery) await this.store.recordDelivery(null);
++      else this.store.update((draft) => {
+         draft.integration.lastDeliveryAt = new Date().toISOString();
+@@ -2074,3 +2083,4 @@
+     } catch (error) {
+-      this.store.update((draft) => {
++      if (this.store.recordDelivery) await this.store.recordDelivery(error.message || String(error));
++      else this.store.update((draft) => {
+         draft.integration.lastDeliveryError = error.message || String(error);
+@@ -2798,3 +2808,3 @@
+   if (!payload?.data) return payload;
+-  const accountState = getAccountScopedState(state, accountId);
++  const accountState = state.accountStateById?.[String(accountId ?? state.activeAccountId ?? '').trim()];
+   const ownId = accountState?.session?.account?.id || state.accounts?.[String(accountId || '')]?.userId || null;

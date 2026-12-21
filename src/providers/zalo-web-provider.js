@@ -983,6 +983,14 @@ export class ZaloWebProvider {
     const bind = (eventName, handler) => {
       api.listener.on(eventName, async (payload) => {
         try {
+          // Spread a burst of non-message events over event-loop turns. Never
+          // block delivery of the next event on a slow external HTTP request.
+          if (eventName !== 'message') {
+            const turn = (this.ingressTurn || Promise.resolve()).then(() => new Promise(resolve => setImmediate(resolve)));
+            this.ingressTurn = turn;
+            await turn;
+            if (this.ingressTurn === turn) this.ingressTurn = null;
+          }
           await runWithAccount(accountId, () => handler.call(this, payload, accountId));
           if (eventName !== 'typing') {
             await runWithAccount(accountId, () => this.deliverWebhookEvent(eventName, payload, accountId)).catch(() => null);
@@ -1902,7 +1910,7 @@ export class ZaloWebProvider {
   }
 
   async deliverWebhookEvent(eventName, payload, accountId) {
-    const state = this.store.read();
+    const state = this.store.readGlobal?.() || this.store.read();
     const integration = state.integration || {};
     if (!integration.enabled || !integration.webhookUrl) return { skipped: true };
     const selectedAccountIds = Array.isArray(integration.selectedAccountIds) ? integration.selectedAccountIds.map(String) : [];
@@ -1945,14 +1953,16 @@ export class ZaloWebProvider {
     try {
       const res = await fetch(integration.webhookUrl, { method: 'POST', headers, body: JSON.stringify(body) });
       if (!res.ok) throw new Error(`Webhook n8n trả HTTP ${res.status}`);
-      this.store.update((draft) => {
+      if (this.store.recordDelivery) await this.store.recordDelivery(null);
+      else this.store.update((draft) => {
         draft.integration.lastDeliveryAt = new Date().toISOString();
         draft.integration.lastDeliveryError = null;
         return draft;
       });
       return { ok: true };
     } catch (error) {
-      this.store.update((draft) => {
+      if (this.store.recordDelivery) await this.store.recordDelivery(error.message || String(error));
+      else this.store.update((draft) => {
         draft.integration.lastDeliveryError = error.message || String(error);
         return draft;
       });
@@ -2671,7 +2681,7 @@ function buildWebhookEnvelope(eventName, payload, account) {
 
 function buildRealtimeWebhookMessagePayload(state, payload, accountId) {
   if (!payload?.data) return payload;
-  const accountState = getAccountScopedState(state, accountId);
+  const accountState = state.accountStateById?.[String(accountId ?? state.activeAccountId ?? '').trim()];
   const ownId = accountState?.session?.account?.id || state.accounts?.[String(accountId || '')]?.userId || null;
   return normalizeHistoryMessage(payload, ownId);
 }
