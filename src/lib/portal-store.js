@@ -28,17 +28,18 @@ export class PortalStore {
       this.cachedState = merged;
       this.cachedStatKey = statKey;
       return merged;
-    } catch {
-      const fallback = buildDefaultPortalState(this.seedAdmin);
-      markPortalStateRevision(fallback, ++this.revisionCounter);
-      this.cachedState = fallback;
-      this.cachedStatKey = null;
-      return fallback;
+    } catch (error) {
+      // Never replace real users and assignments with an empty portal.
+      console.error('[portal-store] cannot read portal.json:', error?.code || error?.name || 'error');
+      if (this.cachedState) return this.cachedState;
+      throw new Error('PORTAL_STATE_UNREADABLE');
     }
   }
 
   write(nextState) {
-    fs.writeFileSync(this.filePath, JSON.stringify(nextState, null, 2));
+    const tempPath = `${this.filePath}.tmp-${process.pid}`;
+    fs.writeFileSync(tempPath, JSON.stringify(nextState, null, 2), { mode: 0o600 });
+    fs.renameSync(tempPath, this.filePath);
     const stat = fs.statSync(this.filePath);
     markPortalStateRevision(nextState, ++this.revisionCounter);
     this.cachedState = nextState;

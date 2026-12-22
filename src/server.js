@@ -505,7 +505,7 @@ async function handleRequest(req, res) {
       });
       await portalSyncService.syncUser(user);
       for (const channel of changedChannels) await portalSyncService.syncChannel(channel);
-      await recordOperationalEvent({ actorUserId: principal.userId, action: 'portal.user.upsert', resourceType: 'user', resourceId: user.id, departmentId: user.departmentIds?.[0] || null, payload: { ...user, permissions: user.permissions, accountIds: requestedAccountIds || undefined } });
+      await recordOperationalEvent({ actorUserId: principal.userId, action: 'portal.user.upsert', resourceType: 'user', resourceId: user.id, departmentId: user.departmentIds?.[0] || null, payload: { ...maskPortalUser(user), permissions: user.permissions, accountIds: requestedAccountIds || undefined } });
       return { ok: true, item: maskPortalUser(user), portal: buildPortalSummary(principal, next) };
     });
   }
@@ -1815,8 +1815,11 @@ function getChiHomeLookupPrincipal(req) {
     || url.searchParams.get('secret')
     || ''
   ).trim();
-  const acceptedSecrets = new Set([chiHomeBookingBridgeSecret, '5804'].filter(Boolean));
-  if (!provided || !acceptedSecrets.has(provided)) return null;
+  if (!provided) return null;
+  if (!chiHomeBookingBridgeSecret || provided !== chiHomeBookingBridgeSecret) {
+    console.warn('[chihome-bridge] rejected lookup secret');
+    return null;
+  }
   return enrichPrincipal({
     id: 'chihome-bridge',
     username: 'chihome-bridge',
