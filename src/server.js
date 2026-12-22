@@ -1655,6 +1655,11 @@ async function handleRequest(req, res) {
   return serveStatic(url.pathname, res);
 }
 
+// Docker stops with SIGTERM: save now, give running sends a few seconds, save again on exit.
+const saveState = () => { try { store.flush(); } catch (error) { console.error('[state-store] final save failed:', error?.code || 'error'); } };
+process.on('exit', saveState);
+for (const signal of ['SIGTERM', 'SIGINT']) process.once(signal, () => { saveState(); setTimeout(() => process.exit(0), 4000); });
+
 server.listen(port, () => {
   console.log(`[zalo-user-server] listening on http://localhost:${port}`);
   console.log(`[zalo-user-server] provider=${providerName} dataDir=${dataDir}`);

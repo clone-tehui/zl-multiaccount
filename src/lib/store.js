@@ -346,9 +346,15 @@ export class JsonStore {
     this.cachedState = null;
     this.cachedStatKey = null;
     this.revisionCounter = 0;
+    // state.json is rewritten whole; collect the changes of one message into a single write.
+    this.flushDelayMs = Math.max(0, Number(process.env.STATE_FLUSH_MS ?? 2000) || 0);
+    this.dirty = false;
+    this.flushTimer = null;
+    this.flushFailed = false;
     fs.mkdirSync(baseDir, { recursive: true });
     if (!fs.existsSync(this.filePath)) {
       this.write(structuredClone(DEFAULT_STATE));
+      this.flush();
     }
   }
 
@@ -366,6 +372,7 @@ export class JsonStore {
   }
 
   readGlobal() {
+    if (this.dirty) return this.cachedState;
     try {
       const stat = fs.statSync(this.filePath);
       const statKey = `${stat.mtimeMs}:${stat.size}`;
@@ -379,12 +386,11 @@ export class JsonStore {
       this.cachedState = merged;
       this.cachedStatKey = statKey;
       return merged;
-    } catch {
-      const fallback = structuredClone(DEFAULT_STATE);
-      markStateRevision(fallback, ++this.revisionCounter);
-      this.cachedState = fallback;
-      this.cachedStatKey = null;
-      return fallback;
+    } catch (error) {
+      // Never replace real conversations with an empty state.
+      console.error('[state-store] cannot read state.json:', error?.code || error?.name || 'error');
+      if (this.cachedState) return this.cachedState;
+      throw new Error('STATE_UNREADABLE');
     }
   }
 
@@ -394,7 +400,7 @@ export class JsonStore {
   }
 
   // These two global receipt fields are last-value metadata. Never combine
-  // deliveries or messages. Resolve each caller only after atomic rename.
+  // deliveries or messages. The file write follows with the next flush.
   recordDelivery(error) {
     if (!this.pendingDelivery) {
       const batch = { fields: {} };
@@ -436,15 +442,37 @@ export class JsonStore {
   }
 
   persistState(nextState) {
-    const payload = JSON.stringify(nextState);
-    const tempPath = `${this.filePath}.tmp-${process.pid}`;
-    fs.writeFileSync(tempPath, payload);
-    fs.renameSync(tempPath, this.filePath);
-    const stat = fs.statSync(this.filePath);
     markStateRevision(nextState, ++this.revisionCounter);
     this.cachedState = nextState;
-    this.cachedStatKey = `${stat.mtimeMs}:${stat.size}`;
+    this.dirty = true;
+    // After a failed write go back to writing at once, so the caller sees the error.
+    if (!this.flushDelayMs || this.flushFailed) this.flush();
+    else this.scheduleFlush(this.flushDelayMs);
     return nextState;
+  }
+
+  scheduleFlush(delay) {
+    if (this.flushTimer) return;
+    this.flushTimer = setTimeout(() => {
+      this.flushTimer = null;
+      try { this.flush(); } catch (error) {
+        console.error('[state-store] cannot write state.json:', error?.code || error?.name || 'error');
+        this.scheduleFlush(5000);
+      }
+    }, delay);
+  }
+
+  flush() {
+    if (!this.dirty) return;
+    this.flushFailed = true;
+    const tempPath = `${this.filePath}.tmp-${process.pid}`;
+    fs.writeFileSync(tempPath, JSON.stringify(this.cachedState));
+    fs.renameSync(tempPath, this.filePath);
+    const stat = fs.statSync(this.filePath);
+    this.cachedStatKey = `${stat.mtimeMs}:${stat.size}`;
+    this.dirty = false;
+    this.flushFailed = false;
+    if (this.flushTimer) { clearTimeout(this.flushTimer); this.flushTimer = null; }
   }
 
   update(mutator) {
