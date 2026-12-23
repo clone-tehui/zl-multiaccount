@@ -33,6 +33,7 @@ test('New accounts start empty, stay independent and do not stop older account w
       state.messages.shared.push({ id: 'background-A', threadId: 'shared', text: 'BACKGROUND-A' });
       return state;
     }));
+    store.flush();
     const reopened = new JsonStore(directory).readGlobal();
     assert.equal(reopened.activeAccountId, 'D');
     for (const accountId of ['A', 'B', 'C', 'D']) {

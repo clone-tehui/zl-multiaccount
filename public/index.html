@@ -10,10 +10,10 @@
     <link rel="icon" type="image/png" sizes="64x64" href="/favicon-64.png?v=20260518zg" />
     <link rel="apple-touch-icon" sizes="512x512" href="/apple-touch-icon.png?v=20260518zg" />
     <link rel="manifest" href="/site.webmanifest?v=20260518zg" />
-    <link rel="stylesheet" href="/styles.css?v=20260921-rbac-full-redesign" />
+    <link rel="stylesheet" href="/styles.css?v=20261010-hide-internal-ai" />
+    <link rel="stylesheet" href="/voice-calls.css?v=20261029-qr-calls" />
     <link rel="stylesheet" href="/rbac-redesign.css?v=20260921-rbac-full-redesign" />
-      <link rel="stylesheet" href="/theme-dark.css?v=20260921-system-theme3" />
-<style id="system-theme-critical">:root{color-scheme:dark!important}html body{background:#10121a!important;color:#f4f5fa!important}html body .auth-overlay{background:radial-gradient(ellipse at 8% 0%,#23203b 0%,transparent 45%),#10121a!important}html body .auth-overlay .auth-card{background:#191b24!important;border:1px solid #333745!important;color:#f4f5fa!important}html body .auth-overlay .auth-card h2{color:#f4f5fa!important}html body .auth-overlay .auth-card span{color:#a2a7b6!important}html body .auth-overlay .auth-card input{background:#11131b!important;border-color:#404450!important;color:#f4f5fa!important}html body .auth-overlay .auth-card button{background:#a79bff!important;border-color:#a79bff!important;color:#181421!important}</style>
+    <link rel="stylesheet" href="/zalo-workspace.css?v=20261103-inbox" />
 </head>
   <body>
     <div id="auth-overlay" class="auth-overlay hidden">
@@ -47,11 +47,19 @@
     </div>
 
     <div class="app-shell hidden" id="app-shell">
+      <nav class="workspace-rail" aria-label="Điều hướng chính">
+        <div class="workspace-brand" aria-label="Tehui Workspace">T</div>
+        <button id="nav-chats" class="rail-button active" type="button" title="Tin nhắn" aria-label="Tin nhắn" data-icon="message"></button>
+        <button id="nav-contacts" class="rail-button" type="button" title="Danh bạ" aria-label="Danh bạ" data-icon="contacts"></button>
+        <button id="nav-tools" class="rail-button" type="button" title="Công cụ Zalo" aria-label="Công cụ Zalo" data-icon="grid"></button>
+        <div class="rail-spacer"></div>
+        <button id="nav-settings" class="rail-button" type="button" title="Quản trị và cài đặt" aria-label="Quản trị và cài đặt" data-icon="settings"></button>
+      </nav>
       <aside class="sidebar">
         <div class="sidebar-top">
           <div class="brand-row">
             <div>
-              <h1>Zalo User Server</h1>
+              <h1>Tin nhắn</h1>
               <p id="account-line" class="muted">Tài khoản quản trị</p>
             </div>
             <span id="session-badge" class="badge badge-offline">Offline</span>
@@ -62,29 +70,30 @@
             <button id="btn-view-utility" class="tab-btn" type="button">Tiện ích</button>
             <div class="theme-switch-wrap">
               <select id="theme-select" class="theme-select" aria-label="Chọn giao diện" title="Chọn giao diện">
-                <option value="default">Mặc định</option>
                 <option value="light">Sáng</option>
                 <option value="dark">Tối</option>
-                <option value="glass">Liquid Glass</option>
-                <option value="origin">Origin Gallery</option>
-          <option value="sample">Tím đêm · Phân quyền</option>
               </select>
               <button id="btn-theme-toggle" class="ghost-btn icon-btn" type="button" title="Đổi giao diện" aria-label="Chuyển đổi giao diện sáng tối">🌙</button>
             </div>
             <button id="btn-logout" class="ghost-btn hidden" type="button">Đăng xuất</button>
           </div>
 
-          <input id="thread-search" class="search-input compact" placeholder="Tìm hội thoại, tên, SĐT, bạn bè, người lạ..." />
+          <div class="workspace-search"><span data-icon="search" aria-hidden="true"></span><input id="thread-search" class="search-input compact" aria-label="Tìm kiếm hội thoại" placeholder="Tìm hội thoại, số điện thoại / username Zalo" /><button id="btn-clear-search" type="button" class="icon-button" aria-label="Xóa tìm kiếm" data-icon="close" hidden></button></div>
+          <div class="inbox-tabs" role="group" aria-label="Lọc hội thoại">
+            <button type="button" class="active" data-inbox-filter="all" aria-pressed="true">Tất cả</button>
+            <button type="button" data-inbox-filter="unread" aria-pressed="false">Chưa đọc</button>
+            <button type="button" data-inbox-filter="group" aria-pressed="false">Nhóm</button>
+          </div>
           <div class="sidebar-summary">
             <span id="thread-count" class="muted">0</span>
             <span id="unread-summary" class="muted">0 chưa đọc</span>
           </div>
           <div class="account-switcher">
             <label class="compact-label account-switcher__field">
-              <span>Account</span>
+              <span>Tài khoản Zalo</span>
               <select id="account-select" class="search-input compact no-top"></select>
             </label>
-            <button id="btn-zalo-account-logout" class="ghost-btn danger-ghost" type="button">Đăng xuất account</button>
+            <button id="btn-zalo-account-logout" class="ghost-btn danger-ghost" type="button" title="Đăng xuất account đang chọn" aria-label="Đăng xuất account đang chọn" data-icon="logout"></button>
           </div>
         </div>
 
@@ -96,6 +105,7 @@
       <main class="main-panel">
         <section id="chat-view" class="view-panel active">
           <header class="chat-header compact-header">
+            <button id="btn-mobile-back" class="icon-button mobile-only" type="button" aria-label="Quay lại danh sách hội thoại" data-icon="back"></button>
             <div id="chat-header-trigger" class="chat-title-wrap chat-title-trigger" role="button" tabindex="0" title="Xem thông tin hội thoại">
               <div id="chat-avatar-wrap"><div id="chat-avatar" class="avatar large">?</div></div>
               <div class="chat-title-meta">
@@ -121,10 +131,20 @@
                 </div>
                 <button id="btn-chat-ai-human" class="ghost-btn chat-ai-quick" type="button">Người xử lý</button>
               </div>
+              <button id="btn-thread-pins" class="ghost-btn" type="button" hidden>Tin ghim</button>
               <button id="btn-thread-meta" class="ghost-btn" type="button">Thông tin</button>
-              <button id="btn-sync" class="secondary-btn" type="button">Đồng bộ lại</button>
+              <button id="btn-chat-search" class="icon-button" type="button" title="Tìm trong hội thoại" aria-label="Tìm trong hội thoại" data-icon="search"></button>
+              <button id="btn-voice-call" class="ghost-btn" type="button" disabled>Gọi thoại</button>
+              <button id="btn-sync" class="secondary-btn" type="button" title="Đồng bộ lại" aria-label="Đồng bộ lại">Đồng bộ lại</button>
             </div>
           </header>
+          <div id="chat-search-bar" class="chat-search-bar" hidden>
+            <input id="chat-message-query" type="search" aria-label="Nội dung cần tìm trong hội thoại" placeholder="Tìm tin nhắn trong hội thoại này…" />
+            <span id="chat-search-count" role="status"></span>
+            <button id="btn-search-prev" class="icon-button" type="button" aria-label="Kết quả trước" data-icon="up"></button>
+            <button id="btn-search-next" class="icon-button" type="button" aria-label="Kết quả sau" data-icon="down"></button>
+            <button id="btn-close-chat-search" class="icon-button" type="button" aria-label="Đóng tìm kiếm tin nhắn" data-icon="close"></button>
+          </div>
 
           <section id="message-list" class="message-list empty-state">
             Chưa chọn hội thoại nào.
@@ -246,9 +266,9 @@
             <div id="quick-messages" class="quick-messages"></div>
             <div class="composer-tools">
               <button id="btn-booking-bridge" class="ghost-btn hidden" type="button">🏨 Đặt phòng</button>
-              <button id="btn-attach" class="ghost-btn" type="button">📎 Tệp/ảnh</button>
-              <button id="btn-emoji" class="ghost-btn" type="button">😊 Emoji</button>
-              <button id="btn-sticker" class="ghost-btn" type="button">🧸 Sticker</button>
+              <button id="btn-attach" class="ghost-btn" type="button" title="Gửi ảnh hoặc tệp"><span data-icon="attachment"></span><span>Tệp / ảnh</span></button>
+              <button id="btn-emoji" class="ghost-btn" type="button"><span data-icon="smile"></span><span>Biểu cảm</span></button>
+              <button id="btn-sticker" class="ghost-btn" type="button"><span data-icon="sticker"></span><span>Sticker</span></button>
               <input id="file-input" type="file" multiple hidden />
             </div>
             <div id="composer-tray" class="composer-tray hidden">
@@ -263,12 +283,14 @@
                 <div id="sticker-grid" class="sticker-grid muted">Đang tải sticker...</div>
               </div>
             </div>
-            <textarea id="message-input" placeholder="Nhập tin nhắn..." rows="2"></textarea>
+            <textarea id="message-input" aria-label="Soạn tin nhắn" placeholder="Nhập tin nhắn…" rows="2"></textarea>
             <button id="btn-send" class="primary-btn" type="button">Gửi</button>
           </footer>
         </section>
 
         <section id="utility-view" class="view-panel utility-view">
+          <header class="utility-heading"><h1>Công cụ và quản lý</h1><p>Các thiết lập áp dụng cho tài khoản Zalo đang chọn.</p></header>
+          <section id="zalo-latest-tools" class="zalo-latest-tools" aria-label="Tính năng Zalo mới"></section>
           <div class="utility-columns">
             <section class="panel utility-panel">
               <div class="panel-title-row">
@@ -279,6 +301,7 @@
               <div id="qr-box" class="qr-box">Chưa có QR</div>
               <div class="row-gap">
                 <button id="btn-start-qr" class="primary-btn" type="button">Thêm account bằng QR</button>
+                <button id="btn-cancel-qr" class="ghost-btn" type="button" hidden>Hủy QR</button>
                 <button id="btn-confirm-qr" class="secondary-btn" type="button">Giả lập đã quét</button>
               </div>
             </section>
@@ -676,7 +699,17 @@
       <button id="image-lightbox-next" class="image-lightbox-nav next" type="button" aria-label="Ảnh sau">›</button>
     </div>
 
-    <script type="module" src="/app.js?v=20261002-account-isolation"></script>
+    <section id="voice-call-panel" class="voice-call-panel" aria-label="Cuộc gọi Zalo" hidden>
+      <h2 id="voice-call-title">Cuộc gọi Zalo</h2>
+      <p id="voice-call-status" role="status" aria-live="polite"></p>
+      <div class="voice-call-actions">
+        <button id="btn-call-accept" type="button" hidden>Nhận cuộc gọi</button>
+        <button id="btn-call-mute" type="button" aria-pressed="false" hidden>Tắt micro</button>
+        <button id="btn-call-end" type="button" hidden>Ngắt máy</button>
+        <button id="btn-call-dismiss" type="button" hidden>Đóng</button>
+      </div>
+    </section>
+    <script type="module" src="/app.js?v=20261103-inbox&amp;fix=actions-search"></script>
     <script src="/rbac-redesign.js?v=20260923-modal-cancel" defer></script>
   </body>
 </html>

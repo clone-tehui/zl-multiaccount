@@ -1,7 +1,13 @@
+import { resolveAppVersion } from '../public/app-version.js';
+import { createProfileImageCache } from './services/profile-image.js';
 import { requestAccountId, projectRequestAccount, validateRequestAccount } from './services/request-account-selection.js';
 import { requestAccountContext, currentRequestAccountId, runWithAccount, withoutAccountContext } from './services/request-account-context.js';
 import { diagnoseAccountIsolation } from './services/account-isolation-diagnostics.js';
+import { installVoiceCallGateway } from './services/voice-call-gateway.js';
+import { authorizeVoiceThread } from './services/voice-call-access.js';
+import { LATEST_ZALO_FEATURES } from './services/zalo-latest-features.js';
 import http from 'node:http';
+import { readCompatMultipart } from './lib/compat-multipart.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
@@ -39,7 +45,7 @@ const dataDir = resolveDataDir();
 const port = Number(process.env.PORT || 4310);
 const providerName = process.env.PROVIDER || 'mock';
 const sessionSecret = process.env.SESSION_SECRET || 'change-me';
-const appVersion = process.env.APP_VERSION || detectAppVersion();
+const appVersion = detectAppVersion();
 const MAX_UPLOAD_FILE_BYTES = 25 * 1024 * 1024;
 const chiHomeBookingBridgeBaseUrl = String(process.env.CHIHOME_BOOKING_BRIDGE_URL || 'https://tehui.io.vn/bridge/zalo-booking').trim();
 const chiHomeBookingBridgeSecret = String(process.env.CHIHOME_BOOKING_BRIDGE_SECRET || '').trim();
@@ -61,6 +67,10 @@ if (db.enabled) {
 }
 const clients = new Set();
 const clientHeartbeats = new Map();
+const lookupGrants = new Map();
+const friendWrites = new Set();
+const openThreadWrites = new Set();
+const loadProfileImage = createProfileImageCache();
 const authSessions = new Map();
 let aiAutomationRuntime = null;
 
@@ -195,6 +205,25 @@ async function handleRequest(req, res) {
 
   if (req.method === 'GET' && url.pathname === '/api/health') {
     return json(res, 200, { ok: true, provider: providerName, dataDir });
+  }
+
+  if (req.method === 'POST' && url.pathname === '/api/threads/ai-chat') {
+    const principal = getRequiredAuth(req);
+    requireAnyPermission(principal, ['conversations.reply']);
+    const body = await readJsonBody(req);
+    return handleAction(res, async () => {
+      const threadId = String(body.threadId || '').trim();
+      const accountId = currentRequestAccountId();
+      assertThreadAccess(principal, threadId);
+      if (!accountId || !store.read().threads?.[threadId]) throw new Error('Không tìm thấy hội thoại trong account này');
+      if (!['ON', 'off'].includes(body.AIchat)) throw new Error('AIchat chỉ nhận ON hoặc off');
+      const next = store.update((draft) => {
+        draft.threads[threadId].AIchat = body.AIchat;
+        return draft;
+      });
+      emitEvent('thread.meta_updated', { accountId, threadId, action: 'ai-chat', view: buildView(next) });
+      return { ok: true, accountId, threadId, AIchat: body.AIchat };
+    });
   }
 
   if (req.method === 'GET' && url.pathname === '/api/version') {
@@ -1167,10 +1196,16 @@ async function handleRequest(req, res) {
 
 
   if (req.method === 'GET' && url.pathname === '/api/friends/search') {
-    getRequiredAuth(req);
+    const principal = getRequiredAuth(req);
     return handleAction(res, async () => {
       const query = url.searchParams.get('q') || '';
       const items = typeof provider.searchUsers === 'function' ? await provider.searchUsers(query) : [];
+      const now = Date.now();
+      for (const [key, grant] of lookupGrants) if (grant.expiresAt <= now) lookupGrants.delete(key);
+      for (const item of items) {
+        if (lookupGrants.size >= 256) lookupGrants.delete(lookupGrants.keys().next().value);
+        lookupGrants.set(discoveryKey(principal, item.id), { item, expiresAt: now + 300000 });
+      }
       return { ok: true, items };
     });
   }
@@ -1203,8 +1238,9 @@ async function handleRequest(req, res) {
     return handleAction(res, async () => {
       if (!body.userId) throw new Error('Thiếu userId');
       if (typeof provider.sendFriendRequest !== 'function') throw new Error('Provider không hỗ trợ kết bạn');
-      await provider.sendFriendRequest(body.userId, body.message || '', body.profile || body);
-      return { ok: true, view: buildView(store.read()) };
+      requirePermission(getRequiredAuth(req), 'conversations.reply');
+      const result = await friendAction(body.userId, () => provider.sendFriendRequest(body.userId, body.message || '', body.profile || body));
+      return { ok: true, relation: result?.relation || 'outgoing_request', view: buildView(store.read()) };
     });
   }
 
@@ -1249,14 +1285,83 @@ async function handleRequest(req, res) {
     });
   }
 
+  if (req.method === 'POST' && url.pathname === '/api/threads/open') {
+    const principal = getRequiredAuth(req);
+    requirePermission(principal, 'conversations.reply');
+    const body = await readJsonBody(req);
+    return handleAction(res, async () => {
+      const threadId = String(body.userId || '').trim();
+      const accountId = currentRequestAccountId();
+      const grant = lookupGrants.get(discoveryKey(principal, threadId));
+      if (!threadId || !accountId || !grant || grant.expiresAt <= Date.now()) {
+        const error = new Error('Hãy tìm lại người dùng trước khi mở hội thoại.'); error.statusCode = 403; throw error;
+      }
+      const writeKey = JSON.stringify([accountId, threadId]);
+      if (openThreadWrites.has(writeKey)) { const error = new Error('Hội thoại đang được mở. Thử lại sau.'); error.statusCode = 409; throw error; }
+      openThreadWrites.add(writeKey);
+      try {
+      // Never adopt an existing conversation or change its assignment through lookup.
+      const existing = store.read().threads?.[threadId];
+      if (existing) { assertThreadAccess(principal, threadId); return { ok: true, threadId }; }
+      if (typeof provider.ensureDirectThreadMetadata !== 'function') throw new Error('Provider chưa hỗ trợ mở hội thoại.');
+      const creation = await provider.ensureDirectThreadMetadata(threadId, accountId);
+      if (!store.read().threads?.[threadId]) throw new Error('Zalo chưa cung cấp đủ thông tin để mở hội thoại.');
+      if (!creation?.created) { assertThreadAccess(principal, threadId); return { ok: true, threadId }; }
+      store.update(draft => { if (draft.threads[threadId]) draft.threads[threadId].openedAt = new Date().toISOString(); return draft; });
+      if (!hasPortalAdminAccess(principal)) {
+        const channel = findPortalChannelByAccountId(portalStore.read(), accountId);
+        if (!channel?.departmentId) throw new Error('Account chưa được gán bộ phận.');
+        // A concurrent inbound/assignment must retain its owner.
+        portalStore.update((draft) => {
+          const key = buildThreadBindingKey(threadId, accountId);
+          if (!resolvePortalThreadBinding(draft, threadId, accountId)) draft.threadBindings[key] = {
+            threadId, accountId, channelId: String(channel.id || channel.code || accountId),
+            departmentId: String(channel.departmentId), assignedUserId: String(principal.userId), queueStatus: 'open'
+          };
+          return draft;
+        });
+        assertThreadAccess(principal, threadId);
+      }
+      return { ok: true, threadId };
+      } finally { openThreadWrites.delete(writeKey); }
+    });
+  }
+
+  if (req.method === 'GET' && url.pathname === '/api/threads/pins') {
+    const principal = getRequiredAuth(req);
+    return handleAction(res, async () => {
+      const threadId = String(url.searchParams.get('threadId') || '');
+      assertThreadAccess(principal, threadId);
+      if (!provider.getGroupPins) return { ok: true, supported: false, items: [], nextPage: null };
+      return { ok: true, ...(await provider.getGroupPins(threadId, { page: url.searchParams.get('page'), count: 20 })) };
+    });
+  }
+
+  if (req.method === 'GET' && url.pathname === '/api/profile-image') {
+    const principal = getRequiredAuth(req);
+    const threadId = String(url.searchParams.get('threadId') || '');
+    assertThreadAccess(principal, threadId);
+    const kind = url.searchParams.get('kind') || 'avatar';
+    if (!['avatar', 'cover'].includes(kind)) return json(res, 400, { ok: false, error: 'Loại ảnh không hợp lệ.' });
+    try {
+      const image = await loadProfileImage(JSON.stringify([currentRequestAccountId(), threadId, kind]), () => provider.getProfileImageUrl(threadId, kind));
+      if (!image) return json(res, 404, { ok: false, error: 'Zalo không cung cấp ảnh này.' });
+      res.writeHead(200, { 'Content-Type': image.contentType, 'Content-Length': image.body.length,
+        'Cache-Control': 'private, no-store', 'X-Content-Type-Options': 'nosniff', 'Vary': 'Cookie' });
+      return res.end(image.body);
+    } catch { return json(res, 502, { ok: false, error: 'Không tải được ảnh hồ sơ. Thử mở lại hồ sơ để cập nhật.' }); }
+  }
+
   if (req.method === 'GET' && url.pathname === '/api/threads/profile') {
     const principal = getRequiredAuth(req);
     return handleAction(res, async () => {
       const threadId = url.searchParams.get('threadId') || '';
       if (!threadId) throw new Error('Thiếu threadId');
-      assertThreadAccess(principal, threadId);
+      assertThreadAccess(principal, url.searchParams.get('parentThreadId') || threadId);
       if (typeof provider.getThreadProfile !== 'function') throw new Error('Provider không hỗ trợ đọc thông tin hội thoại');
-      return { ok: true, item: await provider.getThreadProfile(threadId) };
+      const avatarSize = url.searchParams.get('avatarSize') || 'Large';
+      if (!['Small', 'Medium', 'Large', 'ExtraLarge'].includes(avatarSize)) throw new Error('Kích thước ảnh không hợp lệ.');
+      return { ok: true, item: await provider.getThreadProfile(threadId, { avatarSize, avatarOnly: url.searchParams.get('avatarOnly') === '1', parentThreadId: url.searchParams.get('parentThreadId') || '' }) };
     });
   }
 
@@ -1299,8 +1404,9 @@ async function handleRequest(req, res) {
     return handleAction(res, async () => {
       if (!body.userId) throw new Error('Thiếu userId');
       if (typeof provider.undoFriendRequest !== 'function') throw new Error('Provider không hỗ trợ thu hồi lời mời');
-      await provider.undoFriendRequest(body.userId);
-      return { ok: true, view: buildView(store.read()) };
+      requirePermission(getRequiredAuth(req), 'conversations.reply');
+      await friendAction(body.userId, () => provider.undoFriendRequest(body.userId));
+      return { ok: true, relation: 'stranger', view: buildView(store.read()) };
     });
   }
 
@@ -1352,6 +1458,41 @@ async function handleRequest(req, res) {
     return openEventStream(req, res);
   }
 
+  if (req.method === 'GET' && url.pathname === '/api/zalo/features') {
+    const principal = getRequiredAuth(req);
+    requirePermission(principal, 'conversations.reply');
+    const availability = provider.getLatestFeatureAvailability?.() || { version: '2.2.0', connected: false, features: LATEST_ZALO_FEATURES.map((feature) => ({ ...feature, available: false })) };
+    return json(res, 200, { ...availability, features: availability.features.map((feature) => ({ ...feature, permitted: !feature.manage || hasPermission(principal, 'channels.manage') })) });
+  }
+
+  if (req.method === 'POST' && url.pathname === '/api/zalo/features/run') {
+    const principal = getRequiredAuth(req);
+    const body = await readJsonBody(req);
+    const feature = LATEST_ZALO_FEATURES.find((item) => item.id === body.operation);
+    if (!feature) return json(res, 400, { ok: false, error: 'Tính năng không hợp lệ.' });
+    requirePermission(principal, feature.manage ? 'channels.manage' : 'conversations.reply');
+    if (!currentRequestAccountId()) return json(res, 403, { ok: false, error: 'Chưa có account được cấp.' });
+    return handleAction(res, async () => {
+      if (!provider.runLatestFeature) throw new Error('Provider hiện tại không hỗ trợ tính năng Zalo này.');
+      return { ok: true, accountId: currentRequestAccountId(), result: await provider.runLatestFeature(feature.id, body.payload || {}) };
+    });
+  }
+
+  if (req.method === 'GET' && url.pathname === '/api/calls/capabilities') {
+    const scope = authorizeVoiceCall(req, url.searchParams);
+    return json(res, 200, { audio: Boolean(provider.calls?.available(scope.accountId)), video: false });
+  }
+
+  if (['GET', 'POST'].includes(req.method) && ['/api/sessions/qr', '/api/sessions/qr/cancel'].includes(url.pathname)) {
+    const principal = getRequiredAuth(req);
+    requirePermission(principal, 'channels.manage');
+    const session = provider.qrLogin?.read(principal.userId) || { status: 'idle' };
+    if (session.departmentId) assertDepartmentAccess(principal, session.departmentId);
+    if (req.method === 'POST' && url.pathname.endsWith('/cancel')) return json(res, 200, provider.qrLogin?.cancel(principal.userId) || { status: 'idle' });
+    if (req.method !== 'GET' || url.pathname !== '/api/sessions/qr') return json(res, 405, { ok: false });
+    return json(res, 200, session);
+  }
+
   if (req.method === 'POST' && url.pathname === '/api/sessions/qr/start') {
     const principal = getRequiredAuth(req);
     requirePermission(principal, 'channels.manage');
@@ -1364,6 +1505,8 @@ async function handleRequest(req, res) {
     }
     assertDepartmentAccess(principal, departmentId);
     return handleAction(res, () => provider.startQrLogin({
+      ownerId: principal.userId,
+      departmentId,
       onAuthenticated: async (session) => {
         const account = session?.account || {};
         const accountId = String(account.id || account.userId || '').trim();
@@ -1451,8 +1594,16 @@ async function handleRequest(req, res) {
   if (req.method === 'POST' && (url.pathname === '/api/compat/manager' || url.pathname === '/get/post')) {
     const principal = getRequiredCompatAuth(req);
     requireAdminAccess(principal);
-    const body = await readJsonBody(req);
-    return handleAction(res, async () => ({ ok: true, result: await handleCompatManager(body, provider) }));
+    return handleAction(res, async () => {
+      let body;
+      let uploads = [];
+      if (/^multipart\/form-data(?:;|$)/i.test(req.headers['content-type'] || '')) {
+        ({ body, uploads } = await readCompatMultipart(req));
+        validateBodyAccountScope(body);
+        if (!['send_message', 'sendMessage'].includes(body.operation) || !String(body.conversationId || body.conversation_id || body.chat_id || '').trim()) throw new Error('Multipart requires send_message and conversationId');
+      } else body = await readJsonBody(req);
+      return { ok: true, result: await handleCompatManager(body, provider, uploads) };
+    });
   }
 
   if (req.method === 'POST' && url.pathname === '/api/messages/undo') {
@@ -1654,6 +1805,17 @@ async function handleRequest(req, res) {
 
   return serveStatic(url.pathname, res);
 }
+
+function authorizeVoiceCall(req, query) {
+  const principal = getRequiredAuth(req);
+  requirePermission(principal, 'conversations.reply');
+  const threadId = String(query.get('threadId') || '').trim();
+  const { accountId } = authorizeVoiceThread(principal, query.get('accountId'), threadId, store.readGlobal(), portalStore.read());
+  const ownerId = crypto.createHash('sha256').update(`${principal.userId}\0${req.headers.cookie || ''}`).digest('hex');
+  return { accountId, threadId, ownerId };
+}
+
+if (provider.calls) installVoiceCallGateway(server, { authorize: authorizeVoiceCall, calls: provider.calls });
 
 // Docker stops with SIGTERM: save now, give running sends a few seconds, save again on exit.
 const saveState = () => { try { store.flush(); } catch (error) { console.error('[state-store] final save failed:', error?.code || 'error'); } };
@@ -1977,6 +2139,11 @@ async function readJsonBody(req) {
   for await (const chunk of req) chunks.push(chunk);
   if (chunks.length === 0) return {};
   const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+  validateBodyAccountScope(body);
+  return body;
+}
+
+function validateBodyAccountScope(body) {
   const context = requestAccountContext.getStore();
   const requested = [...new Set([body.accountId, body.credentialId, body.credential_id].filter((value) => value !== undefined && value !== null && value !== '').map(String))];
   if (context?.validate && requested.length) {
@@ -1985,7 +2152,6 @@ async function readJsonBody(req) {
     }
     context.accountId = context.validate(requested[0]);
   }
-  return body;
 }
 
 async function handleAction(res, fn) {
@@ -1995,6 +2161,16 @@ async function handleAction(res, fn) {
     const statusCode = Number(error?.statusCode || error?.status || 400);
     return json(res, statusCode >= 400 && statusCode < 600 ? statusCode : 400, { ok: false, error: error.message || String(error) });
   }
+}
+
+function discoveryKey(principal, userId) {
+  return JSON.stringify([String(principal.userId || principal.username || ''), currentRequestAccountId(), String(userId)]);
+}
+async function friendAction(userId, action) {
+  const key = JSON.stringify([currentRequestAccountId(), String(userId)]);
+  if (friendWrites.has(key)) { const error = new Error('Thao tác kết bạn đang được xử lý.'); error.statusCode = 409; throw error; }
+  friendWrites.add(key);
+  try { return await action(); } finally { friendWrites.delete(key); }
 }
 
 function assertThreadAccess(principal, threadId) {
@@ -2493,7 +2669,7 @@ function openEventStream(req, res) {
     }
   }, 15000);
   clientHeartbeats.set(res, heartbeat);
-  req.on('close', () => {
+  res.on('close', () => {
     clearInterval(heartbeat);
     clientHeartbeats.delete(res);
     clients.delete(client);
@@ -2508,13 +2684,10 @@ function emitEvent(type, payload) {
 function emitAccountEvent(type, payload, accountId) {
   if (type === 'message.created') {
     payload = applyPortalRoutingOnIncoming(payload);
-    const bridgeAccountId = String(payload?.accountId || payload?.view?.activeAccountId || store.read().activeAccountId || '').trim();
-    if (!isChatbotBridgeAccount(bridgeAccountId)) {
-      aiAutomationRuntime?.queueIncoming?.(payload);
-    }
   }
   const portalState = portalStore.read();
   const appState = store.readGlobal();
+  let callDelivered = 0;
   for (const client of clients) {
     const principal = getAuthSession(client.req);
     if (!principal) { client.res.end(); clients.delete(client); continue; }
@@ -2527,9 +2700,19 @@ function emitAccountEvent(type, payload, accountId) {
     const threadId = String(payload?.threadId || payload?.message?.threadId || '');
     const visibleIds = new Set([...(view.threads || []), ...(view.searchableThreads || [])].map((item) => String(item.id)));
     if (threadId && !visibleIds.has(threadId)) continue;
-    const clientPayload = hasWildAccessForPayload(principal) ? buildClientScopedEventPayload(payload, view) : { accountId, threadId: threadId || null, view };
+    if (type.startsWith('call.')) {
+      try {
+        requirePermission(principal, 'conversations.reply');
+        authorizeVoiceThread(principal, accountId, threadId, appState, portalState);
+      } catch { continue; }
+    }
+    const clientPayload = type.startsWith('call.')
+      ? { accountId, threadId, callId: payload.callId }
+      : hasWildAccessForPayload(principal) ? buildClientScopedEventPayload(payload, view) : { accountId, threadId: threadId || null, view };
     client.res.write(`event: ${type}\ndata: ${JSON.stringify({ type, accountId, payload: clientPayload, view })}\n\n`);
+    if (type.startsWith('call.')) callDelivered++;
   }
+  if (type.startsWith('call.')) provider.calls?.diagnose('notify.delivery', { accountId, trace: payload.callId, stage: type, delivered: callDelivered });
 }
 
 function buildClientScopedEventPayload(payload, scopedView) {
@@ -3027,35 +3210,46 @@ function writeUploadsToTempFiles(uploads, baseDir, threadId = null) {
   fs.mkdirSync(uploadDir, { recursive: true });
   const paths = [];
   const meta = [];
+  const directories = [];
 
-  for (const upload of uploads || []) {
-    const name = sanitizeUploadName(upload?.name || 'upload.bin');
-    const contentType = String(upload?.contentType || 'application/octet-stream');
-    const buffer = Buffer.from(String(upload?.data || ''), 'base64');
-    if (!buffer.length) throw new Error(`Tệp ${name} rỗng hoặc không hợp lệ.`);
-    if (buffer.length > MAX_UPLOAD_FILE_BYTES) throw new Error(`Tệp ${name} vượt quá giới hạn 25MB nên không thể gửi.`);
-    const storedName = `${Date.now()}-${Math.random().toString(36).slice(2)}-${name}`;
-    const filePath = path.join(uploadDir, storedName);
-    fs.writeFileSync(filePath, buffer);
-    fs.writeFileSync(`${filePath}.ownership.json`, JSON.stringify({ accountId: currentRequestAccountId(), threadId }));
-    paths.push(filePath);
-    meta.push({
-      name,
-      contentType,
-      size: buffer.length,
-      url: `/api/uploads/${encodeURIComponent(storedName)}?accountId=${encodeURIComponent(currentRequestAccountId() || '')}`,
-      previewUrl: contentType.startsWith('image/') ? `data:${contentType};base64,${upload.data}` : null
-    });
+  const cleanup = () => {
+    for (const filePath of paths) {
+      try { fs.unlinkSync(filePath); } catch {}
+      try { fs.unlinkSync(`${filePath}.ownership.json`); } catch {}
+    }
+    for (const directory of directories) fs.rmSync(directory, { recursive: true, force: true });
+  };
+  try {
+    for (const upload of uploads || []) {
+      const name = sanitizeUploadName(upload?.name || 'upload.bin');
+      const contentType = String(upload?.contentType || 'application/octet-stream');
+      const buffer = Buffer.from(String(upload?.data || ''), 'base64');
+      if (!buffer.length) throw new Error(`Tệp ${name} rỗng hoặc không hợp lệ.`);
+      if (buffer.length > MAX_UPLOAD_FILE_BYTES) throw new Error(`Tệp ${name} vượt quá giới hạn 25MB nên không thể gửi.`);
+      const storedName = `${Date.now()}-${Math.random().toString(36).slice(2)}-${name}`;
+      const directory = upload?.binary ? fs.mkdtempSync(path.join(uploadDir, 'binary-')) : uploadDir;
+      if (upload?.binary) directories.push(directory);
+      const filePath = path.join(directory, upload?.binary ? name : storedName);
+      paths.push(filePath);
+      fs.writeFileSync(filePath, buffer, { mode: 0o600 });
+      fs.writeFileSync(`${filePath}.ownership.json`, JSON.stringify({ accountId: currentRequestAccountId(), threadId }));
+      meta.push({
+        name,
+        contentType,
+        size: buffer.length,
+        url: `/api/uploads/${encodeURIComponent(path.relative(uploadDir, filePath))}?accountId=${encodeURIComponent(currentRequestAccountId() || '')}`,
+        previewUrl: contentType.startsWith('image/') ? `data:${contentType};base64,${upload.data}` : null
+      });
+    }
+  } catch (error) {
+    cleanup();
+    throw error;
   }
 
   return {
     paths,
     meta,
-    cleanup() {
-      for (const filePath of paths) {
-        try { fs.unlinkSync(filePath); } catch {}
-      }
-    }
+    cleanup
   };
 }
 
@@ -3064,7 +3258,7 @@ function sanitizeUploadName(value) {
   return base || 'upload.bin';
 }
 
-async function handleCompatManager(body, provider) {
+async function handleCompatManager(body, provider, binaryUploads = []) {
   const operation = String(body.operation || '').trim();
   const credentialId = String(body.credential_id || body.credentialId || body.accountId || '').trim();
   const conversationId = String(body.conversationId || body.conversation_id || body.chat_id || '').trim();
@@ -3076,7 +3270,7 @@ async function handleCompatManager(body, provider) {
 
   if (operation === 'send_message' || operation === 'sendMessage') {
     const attachments = await resolveCompatAttachments(body.attachmentsUrls || body.attachments_urls || '', body.base64Attachments || body.base64_attachments || '');
-    const saved = writeUploadsToTempFiles(attachments, dataDir, conversationId);
+    const saved = writeUploadsToTempFiles([...attachments, ...binaryUploads], dataDir, conversationId);
     try {
       return await provider.sendMessage({ threadId: conversationId, text: content, attachments: saved.paths, attachmentMeta: saved.meta, ...accountOptions });
     } finally {
@@ -3362,14 +3556,9 @@ function buildCompatDocs() {
 }
 
 function detectAppVersion() {
-  try {
-    const html = fs.readFileSync(path.join(publicDir, 'index.html'), 'utf8');
-    const match = html.match(/app\.js\?v=([^"']+)/i);
-    if (match?.[1]) return match[1];
-  } catch {
-    // ignore and fall back
-  }
-  return String(fs.statSync(path.join(publicDir, 'app.js')).mtimeMs);
+  let html = '';
+  try { html = fs.readFileSync(path.join(publicDir, 'index.html'), 'utf8'); } catch { /* mtime fallback below */ }
+  return resolveAppVersion({ override: process.env.APP_VERSION, html, fallback: String(fs.statSync(path.join(publicDir, 'app.js')).mtimeMs) });
 }
 
 function uniqueStrings(values) {

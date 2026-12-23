@@ -1,3 +1,12 @@
+import { versionFromScriptSrc } from './app-version.js?v=20261103-inbox';
+import { createGroupAvatarUi } from './group-avatar-ui.js?v=20261103-inbox';
+import { createVoiceCallUi } from './voice-call-ui.js?v=20261031-calls';
+import { createWorkspaceUi, uiIcon } from './workspace-ui.js?v=20261030-workspace';
+import { createZaloTools } from './zalo-tools.js?v=20261030-workspace';
+
+const friendActionPending = new Set();
+const friendRelationAck = new Map();
+let friendSearchItems = [];
 const CLIENT_VERSION = detectClientVersion();
 const REQUEST_TIMEOUT_MS = 8000;
 const MAX_UPLOAD_FILE_BYTES = 25 * 1024 * 1024;
@@ -7,8 +16,13 @@ const state = {
   activeThreadId: null,
   authenticated: false,
   authIdentity: null,
+  qrLogin: null,
+  qrPollTimer: null,
   eventSource: null,
   currentView: 'chats',
+  inboxFilter: 'all',
+  historyWindow: null,
+  renderedTimelineKey: null,
   selectedAiDepartmentId: null,
   contextMenu: null,
   replyTo: null,
@@ -45,10 +59,12 @@ const state = {
   isSwitchingAccount: false,
   relationRefreshInFlight: new Set(),
   pendingReactionKeys: new Set(),
+  pendingSearchThread: null,
   integratedSearch: {
     remoteItems: [],
     loading: false,
     query: '',
+    error: '',
     seq: 0,
     timer: null
   },
@@ -346,14 +362,13 @@ function detectClientVersion() {
   try {
     const script = document.querySelector('script[src*="/app.js"]');
     const src = script?.getAttribute('src') || '';
-    const url = new URL(src, window.location.href);
-    return url.searchParams.get('v') || 'dev';
+    return versionFromScriptSrc(src, window.location.href) || 'dev';
   } catch {
     return 'dev';
   }
 }
 
-const SUPPORTED_THEMES = ['default', 'light', 'dark', 'glass', 'origin'];
+const SUPPORTED_THEMES = ['light', 'dark'];
 
 function getStoredTheme() {
   try {
@@ -382,7 +397,7 @@ function setStoredTheme(theme) {
 }
 
 function applyTheme(themeName) {
-  const resolvedTheme = SUPPORTED_THEMES.includes(themeName) ? themeName : 'default';
+  const resolvedTheme = SUPPORTED_THEMES.includes(themeName) ? themeName : 'light';
   state.theme = resolvedTheme;
   setStoredTheme(resolvedTheme);
 
@@ -391,14 +406,14 @@ function applyTheme(themeName) {
   document.body.classList.add(`theme-${resolvedTheme}`);
 
   // Maintain backward compatibility with existing body.dark behavior
-  document.body.classList.toggle('dark', resolvedTheme !== 'light');
+  document.body.classList.toggle('dark', resolvedTheme === 'dark');
 
   if (els.themeSelect && els.themeSelect.value !== resolvedTheme) {
     els.themeSelect.value = resolvedTheme;
   }
   if (els.btnThemeToggle) {
     if (resolvedTheme === 'light') {
-      els.btnThemeToggle.textContent = '🌙';
+      els.btnThemeToggle.innerHTML = uiIcon('moon');
       els.btnThemeToggle.title = 'Chuyển sang giao diện tối';
       els.btnThemeToggle.setAttribute('aria-label', 'Chuyển sang giao diện tối');
     } else if (resolvedTheme === 'glass') {
@@ -410,7 +425,7 @@ function applyTheme(themeName) {
       els.btnThemeToggle.title = 'Chuyển sang giao diện sáng';
       els.btnThemeToggle.setAttribute('aria-label', 'Chuyển sang giao diện sáng');
     } else {
-      els.btnThemeToggle.textContent = '☀️';
+      els.btnThemeToggle.innerHTML = uiIcon('sun');
       els.btnThemeToggle.title = 'Chuyển sang giao diện sáng';
       els.btnThemeToggle.setAttribute('aria-label', 'Chuyển sang giao diện sáng');
     }
@@ -438,7 +453,7 @@ function bindLayoutResizer() {
   let dragging = false;
   const onMove = (event) => {
     if (!dragging) return;
-    const next = Math.min(520, Math.max(240, event.clientX - 10));
+    const next = Math.min(520, Math.max(240, event.clientX - 64));
     state.sidebarWidth = next;
     document.body.style.setProperty('--sidebar-width', `${next}px`);
   };
@@ -459,6 +474,26 @@ function bindLayoutResizer() {
   });
 }
 
+const voiceCalls = createVoiceCallUi({
+  getAccountId: () => state.authenticated ? String(state.view?.activeAccountId || '') : '',
+  getSelection: () => {
+    const thread = [...(state.view?.threads || []), ...(state.view?.searchableThreads || [])].find((item) => String(item.id) === String(state.activeThreadId));
+    if (!state.authenticated || !thread || thread.type !== 'direct' || !state.view?.activeAccountId) return null;
+    return { accountId: String(state.view.activeAccountId), threadId: String(thread.id), name: thread.name || thread.title || 'Cuộc gọi Zalo' };
+  },
+  getJson,
+  notice: showAppNotice
+});
+
+const zaloTools = createZaloTools({ getJson, post, getAccountId: () => state.authenticated ? currentActiveAccountId() : '' });
+const groupAvatars = createGroupAvatarUi({ getJson, getAccountId: currentActiveAccountId, isConnected: () => state.view?.session?.status === 'connected', onChange: () => { renderThreads(); renderMessages(); } });
+const workspaceUi = createWorkspaceUi({
+  openView: switchView,
+  getSelection: () => ({ accountId: currentActiveAccountId(), threadId: state.activeThreadId }),
+  getMessageRows: () => [...els.messageList.querySelectorAll('.message-row')],
+  onFilter: (filter) => { state.inboxFilter = filter; renderThreads(); },
+  onSearchClear: handleIntegratedSearchInput
+});
 boot();
 
 async function boot() {
@@ -476,7 +511,11 @@ function bindEvents() {
   els.btnThemeToggle?.addEventListener('click', toggleTheme);
   els.themeSelect?.addEventListener('change', (e) => applyTheme(e.target.value));
   els.btnRefresh.addEventListener('click', reloadState);
-  els.btnStartQr.addEventListener('click', () => post('/api/sessions/qr/start').then(reloadState));
+  els.btnStartQr.addEventListener('click', () => document.querySelector('[data-rbac-action="qr"]')?.click());
+  document.getElementById('btn-cancel-qr').addEventListener('click', async () => {
+    await post('/api/sessions/qr/cancel');
+    await refreshQrLogin();
+  });
   els.btnConfirmQr.addEventListener('click', () => post('/api/sessions/qr/confirm').then(reloadState));
   els.btnZaloAccountLogout?.addEventListener('click', logoutZaloAccount);
   els.btnSend.addEventListener('click', sendMessage);
@@ -491,8 +530,16 @@ function bindEvents() {
   els.imageLightboxPrev?.addEventListener('click', () => stepImageLightbox(-1));
   els.imageLightboxNext?.addEventListener('click', () => stepImageLightbox(1));
   els.imageLightboxClose.addEventListener('click', closeImageLightbox);
-  els.btnSync.addEventListener('click', () => post('/api/sync/bootstrap').then(reloadState));
-  els.btnThreadMeta.addEventListener('click', toggleThreadMeta);
+  els.btnSync.addEventListener('click', async () => {
+    const button = els.btnSync;
+    button.disabled = true;
+    button.setAttribute('aria-busy', 'true');
+    showAppNotice('Đang đồng bộ tài khoản đang chọn…', 'warning');
+    try { await post('/api/sync/bootstrap'); await reloadState(); showAppNotice('Đã đồng bộ tài khoản.', 'success'); }
+    catch (error) { showAppNotice(error.message || 'Không đồng bộ được. Kiểm tra kết nối account.', 'danger'); }
+    finally { button.disabled = false; button.removeAttribute('aria-busy'); }
+  });
+  els.btnThreadMeta.addEventListener('click', () => openThreadProfile());
   els.chatHeaderTrigger?.addEventListener('click', openThreadProfile);
   els.chatHeaderTrigger?.addEventListener('keydown', (event) => {
     if (event.key === 'Enter' || event.key === ' ') {
@@ -597,6 +644,7 @@ function bindEvents() {
 
 function switchView(name) {
   hideContextMenu();
+  if (name !== 'chats') closeThreadProfile();
   if (name !== 'chats') hideThreadMeta();
   const showingChats = name === 'chats';
   state.currentView = showingChats ? 'chats' : 'utility';
@@ -638,6 +686,9 @@ function setAuthenticated(value, setupRequired = false) {
   document.body.classList.toggle('login-mode', !value);
   els.btnLogout.classList.toggle('hidden', !value);
   if (!value) {
+    state.historyWindow = null;
+    closeThreadProfile();
+    zaloTools.update();
     disconnectEvents();
     els.loginPassword.value = '';
     els.loginForm.classList.toggle('hidden', setupRequired);
@@ -690,6 +741,9 @@ function showSetupError(message) {
 
 async function logout() {
   await post('/api/auth/logout');
+  voiceCalls.stop();
+  clearTimeout(state.qrPollTimer);
+  state.qrLogin = null;
   state.view = null;
   state.authIdentity = null;
   state.rbac = null;
@@ -704,8 +758,9 @@ async function reloadState() {
   const previousActiveThreadId = state.activeThreadId;
   const data = await getJson('/api/state');
   if (requestedAccountId !== String(state.view?.activeAccountId || '')) return;
-  state.view = data;
+  state.view = preserveSearchConversation(data);
   await loadRbacCatalog();
+  await refreshQrLogin();
   hideAppNotice();
   const threadIds = (state.view.threads || []).map((thread) => String(thread.id));
   const requestedThreadId = getRequestedThreadId();
@@ -734,12 +789,14 @@ function connectEvents() {
     state.realtimeFailureCount = 0;
     if (state.appNotice?.message?.includes('Realtime')) hideAppNotice();
   };
-  for (const name of ['snapshot', 'message.created', 'session.updated', 'thread.meta_updated']) {
+  for (const name of ['snapshot', 'message.created', 'session.updated', 'thread.meta_updated', 'call.incoming', 'call.ended']) {
     state.eventSource.addEventListener(name, (event) => {
       if (streamAccountId !== String(state.view?.activeAccountId || '')) return;
       const payload = JSON.parse(event.data);
       const inner = payload.payload || payload;
       if (shouldIgnoreRealtimeEvent(payload, inner)) return;
+      if (name === 'call.incoming') { voiceCalls.incoming(inner); return; }
+      if (name === 'call.ended') { voiceCalls.ended(inner); return; }
       if (name === 'thread.meta_updated' && (inner?.kind === 'reaction' || inner?.kind === 'friend')) {
         applyRealtimeEvent(payload.type || name, {
           ...inner,
@@ -749,7 +806,7 @@ function connectEvents() {
       }
       if (payload.view || payload.threads) {
         saveComposerDraft();
-        state.view = payload.view || payload;
+        state.view = preserveSearchConversation(payload.view || payload);
         syncReplyDraftReference();
         restoreComposerDraft(state.activeThreadId);
         hideAppNotice();
@@ -851,10 +908,11 @@ function applyRealtimeEvent(type, payload) {
   }
 
   if (type === 'thread.meta_updated' && payload?.kind === 'friend') {
+    reconcileFriendAcks(payload.view || state.view, String(payload?.userId || ''));
     const previousIncomingIds = new Set((state.view?.zalo?.incomingRequests || []).map((item) => String(item.id)));
     if (payload.view) {
       saveComposerDraft();
-      state.view = payload.view;
+      state.view = preserveSearchConversation(payload.view);
       syncReplyDraftReference();
       restoreComposerDraft(state.activeThreadId);
     }
@@ -988,6 +1046,7 @@ function syncReplyDraftReference() {
 }
 
 function switchActiveThread(threadId) {
+  closeThreadProfile();
   const nextThreadId = String(threadId || '');
   if (!nextThreadId) return;
   if (String(state.activeThreadId || '') === nextThreadId) {
@@ -1005,7 +1064,12 @@ function switchActiveThread(threadId) {
 }
 
 function render() {
+  workspaceUi.update();
+  zaloTools.update();
+  voiceCalls.updateSelection();
   renderSession();
+  const pinsButton = document.getElementById('btn-thread-pins');
+  if (pinsButton) pinsButton.hidden = currentThread()?.type !== 'group';
   renderThreads();
   renderMessages();
   renderAccounts();
@@ -1099,7 +1163,7 @@ function renderAccounts() {
   }
   if (els.btnZaloAccountLogout) {
     els.btnZaloAccountLogout.disabled = !active || state.isSwitchingAccount;
-    els.btnZaloAccountLogout.textContent = accounts.length > 1 ? 'Đăng xuất account đang chọn' : 'Đăng xuất account Zalo';
+    els.btnZaloAccountLogout.innerHTML = uiIcon('logout');
   }
 }
 
@@ -2258,14 +2322,27 @@ function buildThreadSearchPool() {
   return baseThreads;
 }
 
+function preserveSearchConversation(view) {
+  reconcileFriendAcks(view);
+  const pending = state.pendingSearchThread;
+  if (!pending || String(view?.activeAccountId || '') !== pending.accountId) return view;
+  if ((view.threads || []).some(thread => String(thread.id) === String(pending.thread.id))) {
+    state.pendingSearchThread = null;
+    return view;
+  }
+  return { ...view, threads: [pending.thread, ...(view.threads || [])] };
+}
+
 function openSearchThread(thread, options = {}) {
   ensureSearchResultThread(thread);
+  if (thread.isVirtualSearchResult) state.pendingSearchThread = { accountId: currentActiveAccountId(), thread: (state.view.threads || []).find(item => String(item.id) === String(thread.id)) };
   switchActiveThread(thread.id);
   if (options.clearUnread !== false) clearUnreadForThread(thread.id);
   if (options.renderNow !== false) {
     render();
     switchView('chats');
   }
+  document.body.dataset.mobileChat = 'open';
 }
 
 function ensureSearchResultThread(thread) {
@@ -2318,6 +2395,8 @@ async function handleAccountSelect() {
 }
 
 function resetClientViewForAccountSwitch(accountId) {
+  state.pendingSearchThread = null;
+  state.integratedSearch.error = '';
   saveComposerDraft();
   clearTimeout(state.integratedSearch.timer);
   state.integratedSearch.seq += 1;
@@ -2326,7 +2405,8 @@ function resetClientViewForAccountSwitch(accountId) {
   state.integratedSearch.loading = false;
   els.threadSearch.value = '';
   els.friendSearchResults.textContent = '';
-  els.threadProfileModal.classList.add('hidden');
+  friendSearchItems = [];
+  closeThreadProfile();
   els.eventToastStack.textContent = '';
   hideContextMenu();
   closeImageLightbox();
@@ -2854,9 +2934,12 @@ async function refreshDirectRelation(userId, currentRelation = relationForUser(u
   const id = String(userId || '');
   if (!id || state.relationRefreshInFlight.has(id)) return;
   if (!['stranger', 'outgoing_request', 'incoming_request'].includes(String(currentRelation || ''))) return;
+  const relationAccount = currentActiveAccountId();
   state.relationRefreshInFlight.add(id);
   try {
     const result = await fetchJson(`/api/friends/status?userId=${encodeURIComponent(id)}`, { credentials: 'same-origin' }, { silentNotice: true, timeoutMs: 5000 });
+    if (relationAccount !== currentActiveAccountId()) return;
+    if (result?.relation) setFriendRelationAck(relationAccount, id, result.relation);
     if (result?.relation && String(result.relation) !== String(currentRelation || '')) {
       await reloadState();
     }
@@ -2867,11 +2950,29 @@ async function refreshDirectRelation(userId, currentRelation = relationForUser(u
   }
 }
 
+async function refreshQrLogin() {
+  clearTimeout(state.qrPollTimer);
+  const roles = state.authIdentity?.roles || [];
+  if (!state.authenticated || !roles.some((role) => ['admin', 'manager'].includes(role))) return;
+  try {
+    state.qrLogin = await getJson('/api/sessions/qr');
+    renderSession();
+    if (['starting_qr', 'awaiting_qr_scan', 'qr_scanned', 'syncing'].includes(state.qrLogin.status)) {
+      state.qrPollTimer = setTimeout(() => refreshQrLogin(), 1500);
+    }
+  } catch {
+    state.qrLogin = null;
+  }
+}
+
 function renderSession() {
   const session = state.view?.session;
   if (!session) return;
   const online = session.status === 'connected';
   const lostConnection = ['reconnect_failed', 'login_error'].includes(session.status);
+  const selectedAccount = (state.view?.accounts || []).find(item => String(item.id) === String(state.view?.activeAccountId));
+  const retryNote = 'Mạng gián đoạn. Đang tự thử lại mỗi phút.';
+  const retrying = session.status === 'reconnect_failed' && [session.error, selectedAccount?.error].includes(retryNote);
   els.sessionBadge.textContent = online ? 'Connected' : session.status;
   els.sessionBadge.className = `badge ${online ? 'badge-online' : 'badge-offline'}`;
   const username = String(state.authIdentity?.username || '').trim();
@@ -2879,12 +2980,21 @@ function renderSession() {
   const roleLabel = roles.includes('admin') ? 'Quản trị viên' : roles.includes('staff') ? 'Nhân viên' : 'Người dùng';
   els.accountLine.textContent = username ? `${username} · ${roleLabel}` : 'Tài khoản quản trị';
   els.syncNote.textContent = lostConnection
-    ? 'Phiên Zalo đã rớt. Hãy bấm tạo QR mới và quét lại để nối realtime.'
+    ? (retrying ? retryNote : 'Phiên Zalo đã rớt. Hãy bấm tạo QR mới và quét lại để nối realtime.')
     : [session.syncInfo?.note || '', `Server ${state.serverVersion || CLIENT_VERSION}`].filter(Boolean).join(' · ');
-  if (session.qrImage) {
+  const qrLogin = state.qrLogin;
+  document.getElementById('btn-cancel-qr').hidden = !['starting_qr', 'awaiting_qr_scan', 'qr_scanned'].includes(qrLogin?.status);
+  if (qrLogin && qrLogin.status !== 'idle') {
+    const qrLabels = { starting_qr: 'Đang tạo mã QR…', qr_scanned: 'Đã quét QR. Hãy xác nhận trên điện thoại.', syncing: 'Đang đăng nhập và đồng bộ account mới…', connected: 'Đã thêm account. Chọn account mới trong danh sách.', qr_cancelled: 'Đã hủy QR.' };
+    if (qrLogin.qrImage && qrLogin.status === 'awaiting_qr_scan') {
+      els.qrBox.innerHTML = `<img src="${escapeHtml(qrLogin.qrImage)}" alt="QR login" class="qr-image" /><div>Quét mã bằng Zalo trên điện thoại.</div>`;
+    } else {
+      els.qrBox.textContent = qrLogin.error || qrLabels[qrLogin.status] || 'Hãy tạo mã QR mới.';
+    }
+  } else if (session.qrImage) {
     els.qrBox.innerHTML = `<img src="${session.qrImage}" alt="QR login" class="qr-image" /><div class="qr-code-text">${escapeHtml(session.qrCode || '')}</div>`;
   } else if (lostConnection) {
-    els.qrBox.innerHTML = `<div><strong>Phiên Zalo đã mất kết nối</strong><div class="qr-code-text">${escapeHtml(session.error || 'Hãy tạo QR mới rồi quét lại.')}</div></div>`;
+    els.qrBox.innerHTML = `<div><strong>Phiên Zalo đã mất kết nối</strong><div class="qr-code-text">${escapeHtml(retrying ? retryNote : session.error || 'Hãy tạo QR mới rồi quét lại.')}</div></div>`;
   } else {
     els.qrBox.textContent = session.qrCode || session.error || 'Chưa có QR';
   }
@@ -2896,7 +3006,7 @@ function renderThreads() {
   const searchPool = buildThreadSearchPool();
   const rawQuery = els.threadSearch.value.trim();
   const query = normalizeSearchText(rawQuery);
-  const filteredThreads = query
+  let filteredThreads = query
     ? searchPool.filter((thread) => normalizeSearchText([
       thread.title,
       thread.lastMessageText,
@@ -2905,11 +3015,13 @@ function renderThreads() {
       thread.searchHint,
       ...(thread.participants || []).flatMap((p) => [p.displayName, p.zaloName, p.username, p.phoneNumber])
     ].filter(Boolean).join(' ')).includes(query))
-    : visibleThreads;
+    : searchPool;
+  if (state.inboxFilter === 'unread') filteredThreads = filteredThreads.filter((thread) => Number(thread.unreadCount || 0) > 0);
+  if (state.inboxFilter === 'group') filteredThreads = filteredThreads.filter((thread) => thread.type === 'group');
 
   els.threadCount.textContent = query
     ? `${Number(filteredThreads.length || 0)}/${Number(searchPool.length || 0)}`
-    : `${Number(filteredThreads.length || 0)}/${Number(visibleThreads.length || 0)}`;
+    : `${Number(filteredThreads.length || 0)}/${Number(searchPool.length || 0)}`;
   els.unreadSummary.textContent = `${state.view?.stats?.unreadThreads || 0} chưa đọc`;
   els.threadList.innerHTML = '';
 
@@ -2929,8 +3041,10 @@ function renderThreads() {
   appendSearchSectionTitle(`Người dùng Zalo${state.integratedSearch?.loading ? ' · đang tìm...' : remote.length ? ` · ${remote.length}` : ''}`);
   if (state.integratedSearch?.loading) {
     appendSearchEmpty('Đang tra Zalo theo số điện thoại / username...');
+  } else if (state.integratedSearch.error) {
+    appendSearchEmpty(state.integratedSearch.error);
   } else if (!remote.length) {
-    appendSearchEmpty('Không thấy thêm user Zalo phù hợp.');
+    appendSearchEmpty('Không thấy người dùng. Nhập số điện thoại đầy đủ hoặc username Zalo; kết quả phụ thuộc quyền riêng tư của người nhận.');
   } else {
     for (const item of remote) appendIntegratedUserSearchRow(item);
   }
@@ -2959,12 +3073,12 @@ function appendThreadSearchRow(thread) {
   });
 
   item.innerHTML = `
-    ${renderAvatar(thread.avatarUrl, initials(thread.title))}
+    ${renderThreadAvatar(thread)}
     <div class="thread-meta">
       <div class="thread-title-row">
         <strong>${escapeHtml(thread.title)}</strong>
         <div class="thread-title-actions">
-          <button class="thread-ai-pill ${threadAutomationStatusClass(thread.automation?.mode || 'off')}" type="button" data-role="thread-ai-toggle">${escapeHtml(thread.automation?.mode === 'auto' ? 'AI ON' : thread.automation?.mode === 'snoozed' ? 'AI 30P' : thread.automation?.mode === 'human_only' ? 'NGƯỜI' : 'AI OFF')}</button>
+          <button class="thread-ai-pill ${thread.AIchat === 'ON' ? 'status-auto' : 'status-off'}" type="button" data-role="ai-chat-toggle">AI chat: ${thread.AIchat === 'ON' ? 'ON' : 'off'}</button>
           <span class="thread-time">${formatTime(thread.lastMessageAt)}</span>
           <button class="more-btn" type="button" data-role="thread-more">⋯</button>
         </div>
@@ -2984,7 +3098,20 @@ function appendThreadSearchRow(thread) {
       </div>
     </div>
   `;
-  item.querySelector('[data-role="thread-ai-toggle"]')?.addEventListener('click', (event) => toggleThreadAutomationForThread(thread, event));
+  item.querySelector('[data-role="ai-chat-toggle"]')?.addEventListener('click', async (event) => {
+    event.preventDefault();
+    event.stopPropagation();
+    const button = event.currentTarget;
+    button.disabled = true;
+    try {
+      await post('/api/threads/ai-chat', { accountId: currentActiveAccountId(), threadId: thread.id, AIchat: thread.AIchat === 'ON' ? 'off' : 'ON' });
+      await reloadState();
+    } catch (error) {
+      showAppNotice(error.message || 'Không cập nhật được AI chat.', 'danger');
+    } finally {
+      button.disabled = false;
+    }
+  });
   item.querySelector('[data-role="thread-more"]').addEventListener('click', (event) => {
     event.preventDefault();
     event.stopPropagation();
@@ -3024,7 +3151,7 @@ function appendIntegratedUserSearchRow(user) {
     </div>
   `;
   const actionWrap = row.querySelector('.integrated-user-actions');
-  mountActionButtons(actionWrap, [{ label: 'Mở', className: 'secondary-btn', action: () => openIntegratedSearchUser(user) }, ...directActionButtons(user)], true);
+  mountActionButtons(actionWrap, [...directActionButtons(user)], true);
   row.querySelectorAll('button').forEach((button) => {
     button.addEventListener('click', (event) => event.stopPropagation());
   });
@@ -3046,9 +3173,13 @@ function appendSearchEmpty(text) {
 }
 
 async function openThreadProfile(targetId = '', options = {}) {
+  if (typeof targetId !== 'string') targetId = '';
   const current = currentThread();
   const threadId = String(targetId || current?.id || '');
-  if (!threadId) return;
+  if (!threadId) return showAppNotice('Hãy chọn hội thoại trước.', 'warning');
+  const profileRequest = { accountId: currentActiveAccountId(), threadId };
+  state.profileRequest = profileRequest;
+  document.body.classList.add('info-drawer-open');
   const resetTab = options.resetTab !== false;
   if (resetTab) {
     state.threadProfileTab = 'overview';
@@ -3059,19 +3190,54 @@ async function openThreadProfile(targetId = '', options = {}) {
   const media = targetId && current && current.id !== threadId ? [] : collectThreadMedia(current);
   const files = targetId && current && current.id !== threadId ? [] : collectThreadFiles(current);
   try {
-    const res = await getJson(`/api/threads/profile?threadId=${encodeURIComponent(threadId)}`);
+    const parentThreadId = targetId && current?.type === 'group' && threadId !== String(current.id) ? String(current.id) : '';
+    const res = await getJson(`/api/threads/profile?threadId=${encodeURIComponent(threadId)}&avatarSize=${encodeURIComponent(options.avatarSize || 'Large')}&parentThreadId=${encodeURIComponent(parentThreadId)}`);
+    if (state.profileRequest !== profileRequest || currentActiveAccountId() !== profileRequest.accountId) return;
     state.threadProfile = {
       ...(res.item || {}),
       media,
-      files
+      files,
+      pins: { loading: true, items: [], nextPage: null }
     };
     renderThreadProfile();
+    if (state.threadProfile.type === 'group') loadGroupPins();
   } catch (error) {
+    if (state.profileRequest !== profileRequest) return;
     els.threadProfileContent.innerHTML = `<div class="panel" style="margin:16px;">${escapeHtml(error.message || 'Không tải được thông tin hội thoại.')}</div>`;
   }
 }
 
+function renderGroupPins(pins = {}) {
+  return `<section class="profile-panel"><h3>Tin nhắn đã ghim</h3>
+    ${pins.loading ? '<p role="status">Đang tải tin ghim…</p>' : ''}
+    ${pins.error ? `<p role="alert">${escapeHtml(pins.error)}</p>` : ''}
+    ${pins.supported === false ? '<p>Provider hiện tại chưa hỗ trợ đọc tin ghim.</p>' : ''}
+    ${(pins.items || []).map((item) => `<article class="pinned-message"><strong>${escapeHtml(item.senderName || 'Tin ghim')}</strong><p>${escapeHtml(item.title)}</p></article>`).join('')}
+    ${!pins.loading && !pins.error && pins.supported !== false && !(pins.items || []).length ? '<p>Không có tin ghim trong các trang đã tải.</p>' : ''}
+    ${!pins.loading && (pins.nextPage || pins.error) ? '<button type="button" class="secondary-btn" data-load-pins>Tải thêm / thử lại</button>' : ''}
+    </section>`;
+}
+async function loadGroupPins(page = 1) {
+  const profile = state.threadProfile; const accountId = currentActiveAccountId();
+  if (profile?.type !== 'group') return;
+  profile.pins = { ...(profile.pins || {}), loading: true, error: '' }; renderThreadProfile();
+  try {
+    const result = await getJson(`/api/threads/pins?threadId=${encodeURIComponent(profile.threadId)}&page=${page}`);
+    if (state.threadProfile !== profile || currentActiveAccountId() !== accountId) return;
+    const previous = page === 1 ? [] : profile.pins.items || [];
+    profile.pins = { ...result, items: [...new Map([...previous, ...(result.items || [])].map((item) => [item.id, item])).values()], loading: false };
+  } catch (error) {
+    if (state.threadProfile !== profile || currentActiveAccountId() !== accountId) return;
+    profile.pins = { ...profile.pins, loading: false, error: error.message || 'Không tải được tin ghim.', nextPage: page };
+  }
+  renderThreadProfile();
+}
+
 function closeThreadProfile() {
+  state.profileRequest = null;
+  state.threadProfile = null;
+  els.threadProfileContent.replaceChildren();
+  document.body.classList.remove('info-drawer-open');
   els.threadProfileModal.classList.add('hidden');
 }
 
@@ -3109,8 +3275,8 @@ function renderThreadProfile() {
           <div>Username</div><div>${escapeHtml(data.username || 'Không public')}</div>
           <div>Zalo name</div><div>${escapeHtml(data.zaloName || 'Không public')}</div>
           <div>Trạng thái</div><div>${escapeHtml(data.status || 'Không public')}</div>` : `<div>Thành viên</div><div>${escapeHtml(String(data.totalMember || 0))}</div>`}
-          <div>Gọi thoại</div><div>${data.capabilities?.call ? 'Có hỗ trợ' : 'Chưa thấy API public khả dụng trong zca-js'}</div>
-          <div>Gọi video</div><div>${data.capabilities?.videoCall ? 'Có hỗ trợ' : 'Chưa thấy API public khả dụng trong zca-js'}</div>
+          <div>Gọi thoại</div><div>${data.capabilities?.call ? 'Có hỗ trợ — dùng nút Gọi thoại ở đầu hội thoại' : 'Account chưa sẵn sàng gọi thoại'}</div>
+          <div>Gọi video</div><div>${data.capabilities?.videoCall ? 'Có hỗ trợ' : 'Chưa hỗ trợ'}</div>
         </div>
       </section>
       <section class="profile-panel">
@@ -3155,9 +3321,9 @@ function renderThreadProfile() {
       </div>
     </div>` : '';
   els.threadProfileContent.innerHTML = `
-    <div class="profile-cover" style="background-image:url('${escapeAttribute(data.coverUrl || data.avatarUrl || '')}')"></div>
+    <div class="profile-cover${data.coverUrl ? '' : ' empty-cover'}" style="background-image:url('${escapeAttribute(data.coverUrl ? (data.parentThreadId ? data.coverUrl : profileImageUrl(data.threadId, 'cover')) : '')}')"></div>
     <div class="profile-head">
-      ${renderAvatar(data.avatarUrl, initials(data.title || '?'), 'avatar profile-avatar-lg')}
+      ${renderAvatar(data.avatarUrl, initials(data.title || '?'), 'avatar profile-avatar-lg', '', data.parentThreadId ? '' : data.threadId)}
       <div>
         <h2 class="profile-title">${escapeHtml(data.title || '')}</h2>
         <div class="profile-meta"><span class="mini-chip">${escapeHtml(data.subtitle || '')}</span><span class="mini-chip">${data.type === 'group' ? 'Nhóm' : 'Người dùng'}</span></div>
@@ -3166,17 +3332,21 @@ function renderThreadProfile() {
         <button class="profile-tab ${state.threadProfileTab === 'overview' ? 'active' : ''}" type="button" data-profile-tab="overview">Tổng quan</button>
         <button class="profile-tab ${state.threadProfileTab === 'media' ? 'active' : ''}" type="button" data-profile-tab="media">Ảnh</button>
         <button class="profile-tab ${state.threadProfileTab === 'files' ? 'active' : ''}" type="button" data-profile-tab="files">File</button>
-        ${data.type === 'group' ? `<button class="profile-tab ${state.threadProfileTab === 'members' ? 'active' : ''}" type="button" data-profile-tab="members">Thành viên</button>` : ''}
+        ${data.type === 'group' ? `<button class="profile-tab ${state.threadProfileTab === 'pins' ? 'active' : ''}" type="button" data-profile-tab="pins">Tin ghim</button><button class="profile-tab ${state.threadProfileTab === 'members' ? 'active' : ''}" type="button" data-profile-tab="members">Thành viên</button>` : ''}
       </div>
+      ${data.type === 'direct' ? `<label class="profile-avatar-size">Ảnh hồ sơ<select id="profile-avatar-size" aria-label="Độ phân giải ảnh hồ sơ">${[['Small','Nhỏ · 120px'],['Medium','Vừa · 180px (thử nghiệm)'],['Large','Lớn · 240px'],['ExtraLarge','Rất lớn · 360px (thử nghiệm)']].map(([value,label]) => `<option value="${value}" ${value === (data.avatarSize || 'Large') ? 'selected' : ''}>${label}</option>`).join('')}</select>${data.avatarSizeFallback ? '<span>Zalo chưa hỗ trợ kích thước đã chọn; đang dùng ảnh 240px.</span>' : ''}</label>` : ''}
     </div>
     <div class="profile-body">
       ${state.threadProfileTab === 'overview' ? overview : ''}
       ${state.threadProfileTab === 'media' ? media : ''}
       ${state.threadProfileTab === 'files' ? files : ''}
       ${state.threadProfileTab === 'members' ? membersBlock : ''}
+      ${state.threadProfileTab === 'pins' ? renderGroupPins(data.pins) : ''}
     </div>
   `;
+  els.threadProfileContent.querySelector('[data-load-pins]')?.addEventListener('click', () => loadGroupPins(state.threadProfile?.pins?.nextPage || 1));
   els.threadProfileContent.querySelectorAll('[data-preview-image]').forEach((button) => button.addEventListener('click', () => openImageLightbox(button.dataset.previewImage || '')));
+  els.threadProfileContent.querySelector('#profile-avatar-size')?.addEventListener('change', (event) => openThreadProfile(data.threadId, { resetTab: false, avatarSize: event.target.value }));
   els.threadProfileContent.querySelectorAll('[data-profile-tab]').forEach((button) => button.addEventListener('click', () => {
     state.threadProfileTab = button.dataset.profileTab || 'overview';
     renderThreadProfile();
@@ -3189,10 +3359,7 @@ function renderThreadProfile() {
     const id = button.dataset.profileMember || '';
     if (!id) return;
     try {
-      const res = await getJson(`/api/threads/profile?threadId=${encodeURIComponent(id)}`);
-      state.threadProfile = { ...(res.item || {}), media: [], files: [] };
-      state.threadProfileTab = 'overview';
-      renderThreadProfile();
+      await openThreadProfile(id);
     } catch (error) {
       showAppNotice(error.message || 'Không mở được hồ sơ thành viên.', 'danger');
     }
@@ -3259,9 +3426,18 @@ async function leaveCurrentGroup(silent) {
 
 function renderMessages() {
   const thread = currentThread();
+  const timelineKey = `${currentActiveAccountId()}:${thread?.id || ''}`;
+  const previousTop = els.messageList.scrollTop;
+  const nearBottom = els.messageList.scrollHeight - els.messageList.clientHeight - previousTop < 90;
+  const changedThread = state.renderedTimelineKey !== timelineKey;
+  if (changedThread) state.timelineInitialScroll = true;
+  const renderSequence = (state.timelineRenderSequence || 0) + 1;
+  state.timelineRenderSequence = renderSequence;
+  state.renderedTimelineKey = timelineKey;
+  if (!thread) state.historyWindow = null;
   if (!thread) {
     els.chatTitle.textContent = 'Chọn hội thoại';
-    els.chatSubtitle.textContent = 'Realtime nội bộ server';
+    els.chatSubtitle.textContent = 'Tin nhắn của tài khoản đang chọn';
     els.chatRelationRow.innerHTML = '';
     if (els.chatBookingRow) {
       els.chatBookingRow.innerHTML = '';
@@ -3279,7 +3455,7 @@ function renderMessages() {
   els.chatSubtitle.textContent = thread.type === 'group'
     ? `${thread.totalMember || thread.participantIds?.length || thread.participants?.length || 0} thành viên`
     : 'Chat trực tiếp Zalo';
-  els.chatAvatarWrap.innerHTML = renderAvatar(thread.avatarUrl, initials(thread.title), 'avatar large', 'chat-avatar');
+  els.chatAvatarWrap.innerHTML = renderThreadAvatar(thread, 'avatar large', 'chat-avatar');
   els.renameInput.value = thread.title || '';
   els.assigneeInput.value = thread.assignee || '';
   els.tagsInput.value = (thread.tags || []).join(', ');
@@ -3300,6 +3476,11 @@ function renderMessages() {
     els.chatDirectActions.innerHTML = '';
   }
 
+  const sendingAccount = (state.view?.accounts || []).find((item) => String(item.id) === currentActiveAccountId());
+  const sendingLabel = sendingAccount?.displayName || state.view?.session?.account?.displayName || currentActiveAccountId();
+  els.chatSubtitle.textContent = `Gửi bằng: ${sendingLabel}${thread.type === 'group' ? ' · Nhóm' : ''}`;
+  els.chatSubtitle.title = els.chatSubtitle.textContent;
+
   if (els.chatBookingRow) {
     els.chatBookingRow.innerHTML = '';
     els.chatBookingRow.classList.add('hidden');
@@ -3307,17 +3488,48 @@ function renderMessages() {
 
   els.messageList.className = 'message-list';
   els.messageList.innerHTML = '';
-
-  if (!thread.messages?.length) {
+  ensureActiveHistory(thread);
+  const history = state.historyWindow;
+  const messages = [...new Map([...(history?.messages || []), ...(thread.messages || [])].map((item) => [String(item.id), item])).values()].sort((a, b) => new Date(a.createdAt) - new Date(b.createdAt));
+  const older = document.createElement('button');
+  older.className = 'load-older';
+  older.type = 'button';
+  older.textContent = history?.loading ? 'Đang tải lịch sử…' : history?.error ? 'Thử tải lại lịch sử' : 'Xem tin nhắn trước';
+  older.disabled = Boolean(history?.loading);
+  if (history?.loading || history?.error || messages.length > history.shown) {
+    els.messageList.appendChild(older);
+    older.addEventListener('click', () => {
+      if (history.error) { state.historyWindow = null; renderMessages(); return; }
+      const height = els.messageList.scrollHeight;
+      history.shown += 120;
+      renderMessages();
+      requestAnimationFrame(() => { els.messageList.scrollTop = els.messageList.scrollHeight - height + previousTop; });
+    });
+  }
+  if (!messages.length) {
     els.messageList.classList.add('empty-state');
-    els.messageList.innerHTML = `<div>${escapeHtml(emptyMessageForThread(thread))}</div>`;
+    const empty = document.createElement('div');
+    empty.textContent = state.pendingSearchThread?.accountId === currentActiveAccountId() && String(state.pendingSearchThread.thread.id) === String(thread.id)
+      ? 'Bạn có thể nhắn tin ngay tại đây mà không cần kết bạn trước. Zalo có thể từ chối nếu người nhận chặn tin từ người lạ.'
+      : emptyMessageForThread(thread);
+    els.messageList.appendChild(empty);
     return;
   }
 
-  const visibleMessages = (thread.messages || []).slice(-120);
+  const visibleMessages = messages.slice(-(history?.shown || 120));
   const participants = Array.isArray(thread.participants) ? thread.participants : [];
+  let previousDay = '';
   for (const group of groupMessagesForDisplay(visibleMessages)) {
     const anchorMessage = group.anchor;
+    const date = new Date(anchorMessage.createdAt);
+    const day = Number.isNaN(date.getTime()) ? '' : date.toLocaleDateString('vi-VN');
+    if (day && day !== previousDay) {
+      const separator = document.createElement('div');
+      separator.className = 'message-day';
+      separator.innerHTML = `<span>${escapeHtml(day)}</span>`;
+      els.messageList.appendChild(separator);
+      previousDay = day;
+    }
     const row = document.createElement('div');
     row.className = `message-row ${anchorMessage.isOutgoing ? 'outgoing' : 'incoming'}${thread.type === 'group' && !anchorMessage.isOutgoing ? ' group-message' : ''}`;
     const sender = findContact(anchorMessage.senderId) || participants.find((item) => item.id === anchorMessage.senderId);
@@ -3331,7 +3543,7 @@ function renderMessages() {
         <div class="message-bubble">
           <div class="message-bubble-head">
             ${senderProfileId ? `<button class="message-author profile-link-btn" type="button" data-open-profile="${escapeAttribute(senderProfileId)}">${escapeHtml(senderName)}</button>` : `<div class="message-author">${escapeHtml(senderName)}</div>`}
-            <button class="more-btn message-more-btn" type="button" data-role="message-more">⋯</button>
+            <button class="more-btn message-more-btn" type="button" data-role="message-more" aria-label="Thao tác tin nhắn">${uiIcon('more')}</button>
           </div>
           <div>${renderMessageGroupContent(group)}</div>
           ${renderAutomationTraceForMessage(thread, anchorMessage)}
@@ -3375,8 +3587,34 @@ function renderMessages() {
   }
 
   requestAnimationFrame(() => {
-    els.messageList.scrollTop = els.messageList.scrollHeight;
+    if (state.renderedTimelineKey !== timelineKey || state.timelineRenderSequence !== renderSequence) return;
+    els.messageList.scrollTop = state.timelineInitialScroll || nearBottom ? els.messageList.scrollHeight : previousTop;
+    state.timelineInitialScroll = false;
+    workspaceUi.refreshSearch();
   });
+}
+
+function ensureActiveHistory(thread) {
+  const accountId = currentActiveAccountId();
+  const key = `${accountId}:${thread.id}`;
+  if (state.historyWindow?.key === key) return;
+  if (state.pendingSearchThread?.accountId === accountId && String(state.pendingSearchThread.thread.id) === String(thread.id)) {
+    state.historyWindow = { key, messages: [], shown: 120, loading: false, error: false };
+    return;
+  }
+  const history = { key, messages: [], shown: 120, loading: true, error: false };
+  state.historyWindow = history;
+  getJson(`/api/threads/messages?accountId=${encodeURIComponent(accountId)}&threadId=${encodeURIComponent(thread.id)}`)
+    .then((response) => {
+      if (state.historyWindow !== history || currentActiveAccountId() !== accountId || state.activeThreadId !== thread.id) return;
+      history.messages = response.messages || [];
+      history.loading = false;
+      renderMessages();
+    }).catch(() => {
+      if (state.historyWindow !== history) return;
+      history.loading = false; history.error = true;
+      if (currentActiveAccountId() === accountId && state.activeThreadId === thread.id) renderMessages();
+    });
 }
 
 function renderAutomationTraceForMessage(thread, message) {
@@ -3415,6 +3653,7 @@ function findAutomationTraceForMessage(thread, message) {
 
 function buildThreadMenu(thread) {
   const items = [
+    { label: 'Ghi chú, nhãn và phân công', action: () => { openSearchThread(thread); toggleThreadMeta(); } },
     { label: thread.unreadCount ? 'Đánh dấu đã đọc' : 'Đánh dấu chưa đọc', action: () => thread.unreadCount ? markRead() : markUnread() },
     { label: thread.pinned ? 'Bỏ ghim hội thoại' : 'Ghim hội thoại', action: () => toggleThreadFlag('pin', 'pinned') },
     { label: thread.archived ? 'Bỏ lưu trữ' : 'Lưu trữ hội thoại', action: () => toggleThreadFlag('archive', 'archived') },
@@ -3453,7 +3692,7 @@ function buildMessageMenu(thread, message, group = null) {
   const items = [
     { label: 'Trả lời', action: () => startReply(message) },
     { label: 'Chuyển tiếp', action: () => forwardMessageToThread(forwardTarget) },
-    { label: 'Ghim tin nhắn', action: () => alert('Ghim từng tin nhắn hiện adapter public chưa có write API, mình đang chỉ đọc được pinned message.') }
+    { label: 'Sao chép nội dung', action: () => navigator.clipboard.writeText(message.text || '').catch(() => showAppNotice('Không sao chép được nội dung.', 'danger')) }
   ];
   if (message.isOutgoing && message.raw?.msgId && message.raw?.cliMsgId && !message.deleted) {
     items.push({ label: 'Thu hồi tin nhắn', action: () => undoMessage(message.id) });
@@ -3497,7 +3736,7 @@ function renderMenuItems(container, items) {
       button.addEventListener('click', async (event) => {
         event.stopPropagation();
         hideContextMenu();
-        await item.action();
+        try { await item.action(); } catch (error) { showAppNotice(error.message || 'Không thực hiện được thao tác. Vui lòng thử lại.', 'danger'); }
       });
     }
     container.appendChild(button);
@@ -3922,7 +4161,7 @@ function renderForwardThreadList() {
     button.type = 'button';
     button.className = 'forward-thread-item';
     button.innerHTML = `
-      ${renderAvatar(thread.avatarUrl, initials(thread.title), 'avatar')}
+      ${renderThreadAvatar(thread)}
       <div class="forward-thread-meta">
         <strong>${escapeHtml(thread.title || thread.id)}</strong>
         <div class="muted">${escapeHtml(thread.lastMessageText || (thread.type === 'group' ? `${thread.totalMember || 0} thành viên` : 'Chat trực tiếp Zalo'))}</div>
@@ -4049,14 +4288,30 @@ function friendContactMap() {
 function relationForUser(userId) {
   const id = String(userId || '');
   if (!id) return 'unknown';
-  if (blockedUserMap().has(id)) return 'blocked';
-  if (friendContactMap().has(id)) return 'friend';
+  const contact = findContact(id);
+  if (blockedUserMap().has(id) || contact?.kind === 'blocked') return 'blocked';
+  if (friendContactMap().has(id) || contact?.kind === 'friend') return 'friend';
   if (incomingRequestMap().has(id)) return 'incoming_request';
   if (sentRequestMap().has(id)) return 'outgoing_request';
-  const contact = findContact(id);
-  if (String(contact?.kind || '') === 'blocked') return 'blocked';
-  if (String(contact?.kind || '') === 'friend') return 'friend';
+  if (contact?.relation) return contact.relation;
+  const key = `${currentActiveAccountId()}:${id}`;
+  const acknowledged = friendRelationAck.get(key);
+  if (acknowledged?.expiresAt > Date.now()) return acknowledged.relation;
+  friendRelationAck.delete(key);
   return 'stranger';
+}
+function setFriendRelationAck(accountId, id, relation) {
+  friendRelationAck.set(`${accountId}:${id}`, { relation, expiresAt: Date.now() + 30000 });
+}
+function reconcileFriendAcks(view, changedUserId = null) {
+  const accountId = String(view?.activeAccountId || currentActiveAccountId());
+  for (const [key, ack] of friendRelationAck) {
+    if (ack.expiresAt <= Date.now()) { friendRelationAck.delete(key); continue; }
+    if (!key.startsWith(`${accountId}:`)) continue;
+    const id = key.slice(accountId.length + 1);
+    const contact = (view?.contacts || []).find(item => String(item.id) === id);
+    if (changedUserId === id || contact?.relation || ['friend', 'blocked'].includes(contact?.kind) || Array.isArray(view?.zalo?.sentRequests)) friendRelationAck.delete(key);
+  }
 }
 
 function relationLabel(relation) {
@@ -4080,25 +4335,27 @@ function directActionButtons(user) {
   const id = String(user?.id || '');
   if (!id) return [];
   const relation = relationForUser(id);
-  if (relation === 'friend') return [
+  if (friendActionPending.has(`${currentActiveAccountId()}:${id}`)) return [{ label: 'Đang xử lý…', disabled: true, action: () => {} }];
+  const chat = { label: 'Nhắn tin', className: 'secondary-btn', action: () => openIntegratedSearchUser(user) };
+  if (relation === 'friend') return [chat,
     { label: 'Huỷ kết bạn', className: 'secondary-btn', action: () => removeDirectFriend(user) },
     { label: 'Chặn', className: 'danger-btn', action: () => blockDirectUser(user) }
   ];
   if (relation === 'incoming_request') {
-    return [
+    return [chat,
       { label: 'Chấp nhận', className: 'primary-btn', action: () => acceptFriend(user) },
       { label: 'Từ chối', className: 'secondary-btn', action: () => rejectFriend(user) },
       { label: 'Chặn', className: 'danger-btn', action: () => blockDirectUser(user) }
     ];
   }
   if (relation === 'outgoing_request') {
-    return [
+    return [chat,
       { label: 'Thu hồi', className: 'secondary-btn', action: () => undoFriendRequest(id) },
       { label: 'Chặn', className: 'danger-btn', action: () => blockDirectUser(user) }
     ];
   }
   if (relation === 'blocked') return [{ label: 'Bỏ chặn', className: 'secondary-btn', action: () => unblockDirectUser(user) }];
-  return [
+  return [chat,
     { label: 'Kết bạn', className: 'primary-btn', action: () => requestFriend(user) },
     { label: 'Chặn', className: 'danger-btn', action: () => blockDirectUser(user) }
   ];
@@ -4227,13 +4484,17 @@ function renderAutoReplies() {
 }
 
 async function searchFriends() {
-  const query = els.friendSearchInput.value.trim();
+  const accountId = currentActiveAccountId();
+  const query = normalizeZaloLookup(els.friendSearchInput.value);
   if (!query) return els.friendSearchResults.textContent = 'Nhập username hoặc số điện thoại để tìm.';
   els.friendSearchResults.textContent = 'Đang tìm...';
   try {
     const res = await getJson(`/api/friends/search?q=${encodeURIComponent(query)}`);
+    if (accountId !== currentActiveAccountId() || query !== normalizeZaloLookup(els.friendSearchInput.value)) return;
+    for (const item of res.items || []) rememberLookupRelation(item);
     renderFriendSearchResults(res.items || []);
   } catch (error) {
+    if (accountId !== currentActiveAccountId()) return;
     els.friendSearchResults.textContent = error.message || 'Không tìm được';
   }
 }
@@ -4243,37 +4504,46 @@ function handleIntegratedSearchInput() {
   renderThreads();
 }
 
+function normalizeZaloLookup(query) {
+  const value = String(query || '').trim();
+  const phone = value.replace(/[\s().-]/g, '');
+  return /^\+?\d{8,15}$/.test(phone) ? phone : value;
+}
+
 function scheduleIntegratedRemoteSearch() {
-  const rawQuery = els.threadSearch.value.trim();
+  const rawQuery = normalizeZaloLookup(els.threadSearch.value);
   const normalizedQuery = normalizeSearchText(rawQuery);
-  if (state.integratedSearch.timer) {
-    clearTimeout(state.integratedSearch.timer);
-    state.integratedSearch.timer = null;
-  }
-  if (!normalizedQuery) {
-    state.integratedSearch.remoteItems = [];
-    state.integratedSearch.loading = false;
-    state.integratedSearch.query = '';
+  clearTimeout(state.integratedSearch.timer);
+  state.integratedSearch.timer = null;
+  const seq = ++state.integratedSearch.seq;
+  const accountId = currentActiveAccountId();
+  state.integratedSearch.remoteItems = [];
+  state.integratedSearch.error = '';
+  state.integratedSearch.query = normalizedQuery;
+  state.integratedSearch.loading = false;
+  if (!normalizedQuery) return;
+  if (String(state.view?.session?.status || '').toLowerCase() !== 'connected') {
+    state.integratedSearch.error = 'Account đang mất kết nối Zalo. Kết nối lại account này để tìm người chưa kết bạn.';
     return;
   }
   state.integratedSearch.loading = true;
-  state.integratedSearch.query = normalizedQuery;
-  const seq = ++state.integratedSearch.seq;
   state.integratedSearch.timer = setTimeout(async () => {
+    const isCurrent = () => seq === state.integratedSearch.seq && accountId === currentActiveAccountId();
     try {
       const res = await getJson(`/api/friends/search?q=${encodeURIComponent(rawQuery)}`);
-      if (seq !== state.integratedSearch.seq) return;
+      if (!isCurrent()) return;
+      for (const item of res.items || []) rememberLookupRelation(item);
       state.integratedSearch.remoteItems = dedupeIntegratedRemoteUsers(res.items || []);
-    } catch {
-      if (seq !== state.integratedSearch.seq) return;
-      state.integratedSearch.remoteItems = [];
+    } catch (error) {
+      if (!isCurrent()) return;
+      state.integratedSearch.error = error.message || 'Không tìm được người dùng. Thử lại bằng số điện thoại hoặc username Zalo.';
     } finally {
-      if (seq === state.integratedSearch.seq) {
+      if (isCurrent()) {
         state.integratedSearch.loading = false;
         renderThreads();
       }
     }
-  }, 260);
+  }, 400);
 }
 
 function dedupeIntegratedRemoteUsers(items) {
@@ -4288,14 +4558,18 @@ function dedupeIntegratedRemoteUsers(items) {
   return out;
 }
 
-function openIntegratedSearchUser(user) {
+async function openIntegratedSearchUser(user) {
   const id = String(user?.id || '').trim();
-  if (!id) return;
+  if (!id) return showAppNotice('Kết quả thiếu ID Zalo, hãy tìm lại.', 'warning');
   const existing = buildThreadSearchPool().find((thread) => String(thread.id) === id);
-  if (existing) {
+  if (existing && !existing.isVirtualSearchResult) {
     openSearchThread(existing);
     return;
   }
+  const accountId = currentActiveAccountId();
+  try { await post('/api/threads/open', { userId: id }); }
+  catch (error) { if (accountId === currentActiveAccountId()) showAppNotice(error.message || 'Không mở được hội thoại.', 'danger'); return; }
+  if (accountId !== currentActiveAccountId()) return;
   openSearchThread({
     id,
     title: user.displayName || user.zaloName || user.username || id,
@@ -4320,12 +4594,13 @@ function openIntegratedSearchUser(user) {
 }
 
 function renderFriendSearchResults(items) {
+  friendSearchItems = items;
   els.friendSearchResults.innerHTML = '';
   if (!items.length) return els.friendSearchResults.textContent = 'Không tìm thấy tài khoản phù hợp.';
   for (const item of items) {
     const row = document.createElement('div');
     row.className = 'friend-result-item';
-    const relation = item.isFriend ? 'friend' : item.isRequesting ? 'incoming_request' : item.isRequested ? 'outgoing_request' : relationForUser(item.id);
+    const relation = relationForUser(item.id);
     row.innerHTML = `
       ${renderAvatar(item.avatarUrl, initials(item.displayName || item.username || '?'))}
       <div class="friend-result-meta">
@@ -4347,30 +4622,39 @@ function mountActionButtons(container, buttons, preserveStatusChip = false) {
     node.type = 'button';
     node.className = button.className || 'secondary-btn';
     node.textContent = button.label;
+    node.disabled = Boolean(button.disabled);
     node.addEventListener('click', button.action);
     container.appendChild(node);
   }
 }
 
-async function requestFriend(item) {
+function rememberLookupRelation(item) {
+  setFriendRelationAck(currentActiveAccountId(), item.id, item.isFriend ? 'friend' : item.isRequesting ? 'incoming_request' : item.isRequested ? 'outgoing_request' : 'stranger');
+}
+function renderFriendActionState() {
+  render();
+  if (friendSearchItems.length) renderFriendSearchResults(friendSearchItems);
+  if (state.threadProfile) renderThreadProfile();
+}
+async function performFriendAction(userId, endpoint, payload, relation, successMessage) {
+  const accountId = currentActiveAccountId(); const key = `${accountId}:${userId}`;
+  if (friendActionPending.has(key)) return;
+  friendActionPending.add(key); renderFriendActionState();
   try {
-    const nextItem = {
-      id: String(item.id),
-      displayName: item.displayName || item.username || item.id,
-      avatarUrl: item.avatarUrl || '',
-      message: '',
-      time: Date.now()
-    };
-    const rest = (state.view?.zalo?.sentRequests || []).filter((entry) => String(entry.id) !== String(item.id));
-    if (state.view?.zalo) state.view.zalo.sentRequests = [nextItem, ...rest];
-    if (state.view?.zalo) state.view.zalo.recommendations = (state.view.zalo.recommendations || []).filter((entry) => String(entry.id) !== String(item.id));
-    renderSocialPanels();
-    await post('/api/friends/request', { userId: item.id, message: '', profile: item });
-    await reloadState();
-  } catch (error) {
+    const result = await post(endpoint, payload);
+    if (accountId !== currentActiveAccountId()) return;
+    setFriendRelationAck(accountId, userId, result.relation || relation);
     await reloadState().catch(() => null);
-    showAppNotice(error.message || 'Gửi lời mời thất bại', 'danger');
+    if (accountId === currentActiveAccountId()) showAppNotice(successMessage, 'success');
+  } catch (error) {
+    if (accountId === currentActiveAccountId()) showAppNotice(error.message || 'Thao tác thất bại. Hãy kiểm tra trạng thái trước khi thử lại.', 'danger');
+  } finally {
+    friendActionPending.delete(key);
+    if (accountId === currentActiveAccountId()) renderFriendActionState();
   }
+}
+async function requestFriend(item) {
+  return performFriendAction(item.id, '/api/friends/request', { userId: item.id, message: '', profile: item }, 'outgoing_request', 'Zalo đã xác nhận gửi lời mời kết bạn.');
 }
 
 async function acceptFriend(item) {
@@ -4671,10 +4955,19 @@ async function sendSticker(sticker) {
   }
 }
 
-function renderAvatar(url, fallback, className = 'avatar', id = '') {
-  const safeId = id ? ` id="${id}"` : '';
-  if (url) return `<div${safeId} class="${className} avatar-image" style="background-image:url('${escapeAttribute(url)}')">&nbsp;</div>`;
-  return `<div${safeId} class="${className}">${escapeHtml(fallback)}</div>`;
+function renderThreadAvatar(thread, className = 'avatar', id = '') {
+  return thread.type === 'group' ? groupAvatars.render(thread, className, id) : renderAvatar(thread.avatarUrl, initials(thread.title), className, id, thread.id);
+}
+function profileImageUrl(threadId, kind = 'avatar') {
+  return `/api/profile-image?accountId=${encodeURIComponent(currentActiveAccountId())}&threadId=${encodeURIComponent(threadId)}&kind=${kind}`;
+}
+function renderAvatar(url, fallback, className = 'avatar', id = '', targetThreadId = '') {
+  const safeId = id ? ` id="${escapeAttribute(id)}"` : '';
+  const matchingThread = targetThreadId || (state.view?.threads || []).find((thread) => url && thread.avatarUrl === url)?.id;
+  const refreshSource = matchingThread && state.view?.session?.status === 'connected' ? profileImageUrl(matchingThread) : '';
+  const source = /^https:\/\//i.test(String(url || '')) ? url : refreshSource;
+  const safeSource = source && (/^https:\/\//i.test(source) || source.startsWith('/api/profile-image?')) ? source : '';
+  return `<div${safeId} class="${escapeAttribute(className)} profile-image-fallback"><span aria-hidden="true">${escapeHtml(fallback)}</span>${safeSource ? `<img src="${escapeAttribute(safeSource)}" data-profile-refresh="${escapeAttribute(refreshSource)}" alt="" loading="lazy" referrerpolicy="no-referrer" onerror="if(this.dataset.profileRefresh &amp;&amp; !this.dataset.refreshed){this.dataset.refreshed='1';this.src=this.dataset.profileRefresh}else{this.remove()}" />` : ''}</div>`;
 }
 
 async function sendMessage() {
@@ -4685,8 +4978,9 @@ async function sendMessage() {
     showAppNotice('Hãy chọn hội thoại trước khi gửi.', 'warning');
     return;
   }
-  if (!text && !state.pendingAttachments.length) return;
+  if (!text && !state.pendingAttachments.length) return showAppNotice('Nhập tin nhắn hoặc chọn tệp trước khi gửi.', 'warning');
 
+  const sendingAccountId = currentActiveAccountId();
   const threadId = state.activeThreadId;
   const replyTo = state.replyTo;
   const pendingAttachments = state.pendingAttachments.map((item) => ({ ...item }));
@@ -4722,10 +5016,11 @@ async function sendMessage() {
     await post('/api/messages/send', payload, { timeoutMs: hasAttachments ? 60000 : 30000 });
     optimisticMessage.pending = false;
     optimisticMessage.sent = true;
-    renderMessages();
+    if (currentActiveAccountId() === sendingAccountId) renderMessages();
   } catch (error) {
     optimisticMessage.pending = false;
     optimisticMessage.failed = true;
+    if (currentActiveAccountId() !== sendingAccountId) return;
     renderMessages();
     if (!hasAttachments) {
       els.messageInput.value = rawText;
@@ -4812,17 +5107,7 @@ async function setAutoDelete(ttl) {
 }
 
 async function undoFriendRequest(userId) {
-  const previous = Array.isArray(state.view?.zalo?.sentRequests) ? [...state.view.zalo.sentRequests] : [];
-  try {
-    if (state.view?.zalo) state.view.zalo.sentRequests = previous.filter((item) => String(item.id) !== String(userId));
-    renderSocialPanels();
-    await post('/api/friends/request/undo', { userId });
-    await reloadState();
-  } catch (error) {
-    if (state.view?.zalo) state.view.zalo.sentRequests = previous;
-    renderSocialPanels();
-    showAppNotice(error.message || 'Thu hồi lời mời kết bạn thất bại', 'danger');
-  }
+  return performFriendAction(userId, '/api/friends/request/undo', { userId }, 'stranger', 'Zalo đã xác nhận thu hồi lời mời.');
 }
 
 async function undoMessage(messageId) {
@@ -5063,6 +5348,7 @@ function showAppNotice(message, tone = 'warning') {
   els.appNotice.className = `app-notice app-notice--${tone}`;
   els.appNoticeText.textContent = message;
   els.appNotice.classList.remove('hidden');
+  if (tone === 'success') { const notice = state.appNotice; setTimeout(() => { if (state.appNotice === notice) hideAppNotice(); }, 4000); }
 }
 
 function hideAppNotice() {
@@ -5410,5 +5696,7 @@ function escapeHtml(value) {
 }
 
 function escapeAttribute(value) {
-  return String(value).replaceAll("'", '%27');
+  return escapeHtml(String(value).replaceAll("'", '%27'));
 }
+
+document.getElementById('btn-thread-pins')?.addEventListener('click', async () => { await openThreadProfile(); if (state.threadProfile?.type === 'group') { state.threadProfileTab = 'pins'; renderThreadProfile(); } });

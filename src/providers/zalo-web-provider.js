@@ -4,6 +4,11 @@ import { requestAccountContext, runWithAccount, withoutAccountContext } from '..
 import { Zalo, ThreadType, AvatarSize, LoginQRCallbackEventType } from 'zca-js';
 import { appendMessage, getAccountScopedState, replaceThreadMessages, resetChatState, switchActiveAccountState, updateAccountScopedState, upsertContact, upsertThread } from '../lib/store.js';
 import { ChatbotBridgeService } from '../services/chatbot-bridge-service.js';
+import { appendAiChat } from '../services/ai-chat-switch.js';
+import { QrLoginSession } from '../services/qr-login-session.js';
+import { createCallDiagnostics } from '../services/voice-call-diagnostics.js';
+import { ZaloVoiceCalls, attachVoiceCallApi } from '../services/zalo-voice-calls.js';
+import { LATEST_ZALO_FEATURES, executeLatestZaloFeature } from '../services/zalo-latest-features.js';
 
 const LABEL_COLORS = ['#d91b1b', '#f31bc8', '#ff6905', '#fac000', '#4bc377', '#0068ff', '#7c3aed', '#0891b2'];
 const GROUP_HISTORY_SYNC_COUNT = Math.max(30, Math.min(200, Number(process.env.ZALO_GROUP_HISTORY_SYNC_COUNT || 100)));
@@ -33,11 +38,34 @@ export class ZaloWebProvider {
     this.accountClients = new Map();
     this.keepAliveTimers = new Map();
     this.realtimeAttached = new Set();
+    this.discoveredUsers = new Map();
+    this.friendActions = new Set();
+    this.messageClaims = new Set();
+    this.realtimeQueues = new Map();
     this.pendingAlbumWebhooks = new Map();
     this.pendingQrCredentials = null;
     this.accountSyncPromises = new Map();
     this.keepAliveFailures = new Map();
     this.chatbotBridge = new ChatbotBridgeService();
+    this.qrLogin = new QrLoginSession(() => new Zalo({ ...ZALO_CLIENT_OPTIONS, logging: false, checkUpdate: false }));
+    this.calls = new ZaloVoiceCalls(emit, undefined, {
+      diagnose: createCallDiagnostics(store.baseDir),
+      record: (call) => {
+        // Local history only: do not enqueue AI, webhook, or send a Zalo message.
+        const duration = `${String(Math.floor(call.durationSeconds / 60)).padStart(2, '0')}:${String(call.durationSeconds % 60).padStart(2, '0')}`;
+        const label = call.direction === 'outgoing' ? 'Cuộc gọi đi' : 'Cuộc gọi đến';
+        const outcome = call.reason === 'rejected' ? ' · Đã từ chối' : call.reason === 'missed' ? ' · Cuộc gọi nhỡ' : ['error', 'setup_timeout', 'media_error', 'disconnected'].includes(call.reason) ? ' · Không kết nối được' : !call.connected ? (call.direction === 'incoming' ? ' · Cuộc gọi nhỡ' : ' · Không được trả lời') : '';
+        const message = { id: `call-${call.trace}`, accountId: call.accountId, threadId: call.threadId, type: 'call.log', text: `☎ ${label}${outcome}\nThời lượng: ${duration}`, isOutgoing: call.direction === 'outgoing', createdAt: new Date(call.createdAt).toISOString(), attachments: [] };
+        try {
+          const { nextState } = this.updateAccountState(call.accountId, (draft) => {
+            if (draft.threads?.[call.threadId]?.type !== 'direct') return draft;
+            appendMessage(draft, { ...message, senderId: message.isOutgoing ? String(draft.session?.account?.id || call.accountId) : call.threadId });
+            return draft;
+          });
+          this.emit('thread.meta_updated', { accountId: call.accountId, threadId: call.threadId, view: nextState });
+        } catch { console.warn('[voice] Could not persist local call history'); }
+      }
+    });
   }
 
   get api() {
@@ -58,6 +86,17 @@ export class ZaloWebProvider {
     if (key) return this.accountClients.get(key)?.api || null;
     const activeKey = String(this.store.read().activeAccountId || '').trim();
     return activeKey ? this.accountClients.get(activeKey)?.api || null : null;
+  }
+
+  getLatestFeatureAvailability() {
+    const api = this.getAccountApi(this.store.read().activeAccountId);
+    return { version: '2.2.0', connected: Boolean(api), features: LATEST_ZALO_FEATURES.map((feature) => ({ ...feature, available: Boolean(api && typeof api[feature.id] === 'function') })) };
+  }
+
+  async runLatestFeature(operation, payload) {
+    const accountId = String(this.store.read().activeAccountId || '');
+    if (!accountId) throw new Error('Chọn account trước khi sử dụng tính năng Zalo.');
+    return executeLatestZaloFeature(this.getAccountApi(accountId), operation, payload);
   }
 
   scopedRead(accountId) {
@@ -171,6 +210,7 @@ export class ZaloWebProvider {
     if (accountId && String(requestAccountContext.getStore()?.accountId || '') !== String(accountId)) return runWithAccount(accountId, () => this.handleConnectionLoss(error, status, accountId));
     const targetAccountId = accountId || this.store.read().activeAccountId || null;
     if (targetAccountId) {
+      void this.calls.disconnect(targetAccountId);
       const client = this.accountClients.get(targetAccountId);
       if (client) client.api = null;
       this.keepAliveFailures.delete(targetAccountId);
@@ -258,52 +298,15 @@ export class ZaloWebProvider {
   }
 
   startQrLogin(options = {}) {
-    if (requestAccountContext.getStore()) return withoutAccountContext(() => this.startQrLogin(options));
-    if (this.loginPromise) {
-      const current = this.store.read().session || {};
-      const retryable = ['qr_declined', 'qr_expired'].includes(current.status);
-      if (!retryable) return current;
-      // zca-js resolves its callback flow with `undefined` after a declined QR.
-      // Clear the settled/stale promise so this click starts a genuinely new QR.
-      this.loginPromise = null;
-    }
-
-    this.pendingQrCredentials = null;
-    this.zalo = new Zalo(ZALO_CLIENT_OPTIONS);
-    this.store.update((state) => {
-      state.session.provider = 'zalo-web';
-      state.session.status = 'starting_qr';
-      state.session.error = null;
-      state.session.updatedAt = new Date().toISOString();
-      return state;
-    });
-    this.emit('session.updated', this.store.read().session);
-
-    this.loginPromise = this.zalo
-      .loginQR({}, (event) => this.onLoginEvent(event))
-      .then(async (api) => {
-        this.api = api;
-        const accountId = await this.afterLogin(api, null, { syncUi: true, credentials: this.pendingQrCredentials, loadHistory: true });
-        const session = this.store.read().session;
-        const account = this.store.read().accounts?.[accountId] || {};
-        // The caller can atomically attach the newly authenticated account to its
-        // authorized portal department before the QR flow is considered complete.
-        if (typeof options.onAuthenticated === 'function') await options.onAuthenticated({
-          ...session,
-          account: { ...account, id: accountId, userId: accountId }
-        });
-        return session;
-      })
-      .catch((error) => {
-        this.handleConnectionLoss(error, 'login_error');
-        throw error;
-      })
-      .finally(() => {
-        this.loginPromise = null;
-        this.pendingQrCredentials = null;
-      });
-
-    return this.store.read().session;
+    return withoutAccountContext(() => this.qrLogin.start({
+      ownerId: options.ownerId,
+      departmentId: options.departmentId,
+      complete: async (api, credentials) => {
+        const accountId = await this.afterLogin(api, null, { syncUi: false, credentials, loadHistory: true });
+        const account = this.store.readGlobal().accounts?.[accountId] || {};
+        if (typeof options.onAuthenticated === 'function') await options.onAuthenticated({ account: { ...account, id: accountId, userId: accountId } });
+      }
+    }));
   }
 
   confirmQrLogin() {
@@ -318,33 +321,25 @@ export class ZaloWebProvider {
     const keyword = String(query || '').trim();
     if (!keyword) return [];
 
-    const attempts = [];
-    if (/^\+?\d{8,15}$/.test(keyword.replace(/\s+/g, ''))) {
-      attempts.push(() => api.findUser(keyword.replace(/\s+/g, ''), AvatarSize.Small));
-    }
-    attempts.push(() => api.findUserByUsername(keyword, AvatarSize.Small));
+    const phone = keyword.replace(/[\s().-]/g, '').replace(/^\+/, '');
+    const user = /^\d{8,15}$/.test(phone)
+      ? await api.findUser(phone, AvatarSize.Large)
+      : await api.findUserByUsername(keyword.replace(/^@/, ''), AvatarSize.Large);
+    const normalized = normalizeFoundUser(user);
+    if (!normalized?.id) return [];
+    const relation = await api.getFriendRequestStatus(normalized.id).catch(() => null);
+    const item = { ...normalized, isFriend: relation?.is_friend === 1,
+      isRequested: relation?.is_requested === 1, isRequesting: relation?.is_requesting === 1 };
+    const now = Date.now();
+    for (const [key, value] of this.discoveredUsers) if (value.expiresAt < now) this.discoveredUsers.delete(key);
+    if (this.discoveredUsers.size >= 256) this.discoveredUsers.delete(this.discoveredUsers.keys().next().value);
+    this.discoveredUsers.set(`${accountId}:${item.id}`, { item, expiresAt: now + 300000 });
+    return [item];
+  }
 
-    const results = [];
-    const seen = new Set();
-    for (const run of attempts) {
-      try {
-        const user = await run();
-        const normalized = normalizeFoundUser(user);
-        if (normalized && !seen.has(normalized.id)) {
-          const relation = await api.getFriendRequestStatus(normalized.id).catch(() => null);
-          seen.add(normalized.id);
-          results.push({
-            ...normalized,
-            isFriend: relation?.is_friend === 1,
-            isRequested: relation?.is_requested === 1,
-            isRequesting: relation?.is_requesting === 1
-          });
-        }
-      } catch {
-        // ignore individual lookup errors
-      }
-    }
-    return results;
+  getDiscoveredUser(accountId, userId) {
+    const entry = this.discoveredUsers.get(`${accountId}:${userId}`);
+    return entry?.expiresAt > Date.now() ? entry.item : null;
   }
 
   async refreshFriendStatus(userId, options = {}) {
@@ -355,7 +350,7 @@ export class ZaloWebProvider {
     if (!targetId) throw new Error('Thiếu userId');
 
     const [relation, profileInfo] = await Promise.all([
-      api.getFriendRequestStatus(targetId).catch(() => null),
+      api.getFriendRequestStatus(targetId),
       api.getUserInfo(targetId, AvatarSize.Small).catch(() => null)
     ]);
     const profile = profileInfo?.changed_profiles?.[targetId] || null;
@@ -395,6 +390,7 @@ export class ZaloWebProvider {
         ...existing,
         ...(normalized || {}),
         id: targetId,
+        relation: nextRelation,
         kind: nextRelation === 'friend' ? 'friend' : existing.kind === 'blocked' ? 'blocked' : 'stranger'
       });
       if (draft.threads[targetId]) {
@@ -421,10 +417,14 @@ export class ZaloWebProvider {
       };
       const rest = (draft.zalo.sentRequests || []).filter((item) => String(item.id) !== String(userId));
       draft.zalo.sentRequests = [nextItem, ...rest];
+      const existing = draft.contacts[String(userId)] || {};
+      const relation = ['friend', 'blocked'].includes(existing.kind) ? existing.kind : 'outgoing_request';
+      upsertContact(draft, { ...existing, ...nextItem, kind: existing.kind || 'stranger', relation });
+      if (draft.threads[String(userId)]) draft.threads[String(userId)].source = relation;
       draft.zalo.recommendations = (draft.zalo.recommendations || []).filter((item) => String(item.id) !== String(userId));
       return draft;
     });
-    return { ok: true };
+    return { ok: true, relation: getAccountScopedState(this.store.read(), accountId).contacts[String(userId)]?.relation || 'outgoing_request' };
   }
 
   async acceptFriendRequest(userId, profile = {}) {
@@ -464,13 +464,23 @@ export class ZaloWebProvider {
     return { ok: true };
   }
 
-  async getThreadProfile(threadId) {
-    const { api, accountState, thread } = this.getActiveThreadContext(threadId);
+  async getThreadProfile(threadId, options = {}) {
+    let api, accountState, thread;
+    if (options.parentThreadId) {
+      const parent = this.getActiveThreadContext(options.parentThreadId);
+      if (parent.thread.type !== 'group') throw new Error('Hội thoại gốc không phải nhóm.');
+      const result = await parent.api.getGroupInfo(String(options.parentThreadId));
+      const group = result.gridInfoMap?.[options.parentThreadId];
+      if (!group || !extractGroupMemberIds(group).includes(String(threadId))) throw new Error('Người dùng không còn thuộc nhóm được phép xem.');
+      api = parent.api; accountState = parent.accountState; thread = { id: threadId, type: 'direct' };
+    } else ({ api, accountState, thread } = this.getActiveThreadContext(threadId));
 
     if (thread.type === 'group') {
-      const info = await api.getGroupInfo(threadId).catch(() => ({ gridInfoMap: {} }));
+      const info = await api.getGroupInfo(threadId);
       const group = info?.gridInfoMap?.[threadId] || null;
-      const memberIds = extractGroupMemberIds(group, thread.participantIds || []);
+      if ((info?.removedsGroup || []).map(String).includes(String(threadId))) throw new Error('Không còn quyền xem nhóm này.');
+      const allMemberIds = extractGroupMemberIds(group, thread.participantIds || []);
+      const memberIds = options.avatarOnly ? allMemberIds.slice(0, 4) : allMemberIds;
       const memberProfiles = memberIds.length
         ? await api.getGroupMembersInfo(memberIds).catch(() => ({ profiles: {} }))
         : { profiles: {} };
@@ -480,11 +490,11 @@ export class ZaloWebProvider {
         title: group?.name || thread.title,
         subtitle: `${group?.totalMember || memberIds.length || thread.participantIds?.length || 0} thành viên`,
         avatarUrl: group?.fullAvt || group?.avt || thread.avatarUrl || '',
-        coverUrl: group?.fullAvt || group?.avt || thread.avatarUrl || '',
+        coverUrl: group?.cover || group?.coverUrl || '',
         description: group?.desc || '',
         createdTime: group?.createdTime || null,
         totalMember: group?.totalMember || memberIds.length || thread.participantIds?.length || 0,
-        members: memberIds.map((id) => normalizeGroupMemberProfile(memberProfiles?.profiles?.[id] || {}, group?.currentMems?.find((item) => String(item.id) === String(id)) || {}, accountState.contacts?.[id] || {})),
+        members: memberIds.map((id) => normalizeGroupMemberProfile(memberProfiles?.profiles?.[id] || memberProfiles?.profiles?.[`${id}_0`] || { id }, group?.currentMems?.find((item) => String(item.id) === String(id)) || {}, accountState.contacts?.[id] || {})),
         capabilities: {
           call: false,
           videoCall: false,
@@ -496,16 +506,26 @@ export class ZaloWebProvider {
       };
     }
 
-    const profileRes = await api.getUserInfo(threadId, AvatarSize.Large).catch(() => ({ changed_profiles: {} }));
+    const requestedAvatarSize = ['Small', 'Medium', 'Large', 'ExtraLarge'].includes(options.avatarSize) ? options.avatarSize : 'Large';
+    let resolvedAvatarSize = requestedAvatarSize;
+    const profileRes = await api.getUserInfo(threadId, AvatarSize[requestedAvatarSize]).catch(async () => {
+      resolvedAvatarSize = 'Large';
+      return requestedAvatarSize !== 'Large' ? api.getUserInfo(threadId, AvatarSize.Large).catch(() => ({ changed_profiles: {} })) : { changed_profiles: {} };
+    });
     const profile = profileRes?.changed_profiles?.[threadId] || {};
     const contact = accountState.contacts?.[threadId] || {};
+    const fullAvatar = typeof api.getFullAvatar === 'function' ? await api.getFullAvatar(threadId).catch(() => null) : null;
+    const avatarProfile = typeof api.getAvatarUrlProfile === 'function' ? await api.getAvatarUrlProfile(threadId, AvatarSize.Large).catch(() => null) : null;
     return {
       type: 'direct',
       threadId,
+      parentThreadId: options.parentThreadId || null,
+      avatarSize: resolvedAvatarSize,
+      avatarSizeFallback: resolvedAvatarSize !== requestedAvatarSize,
       title: profile.displayName || profile.zaloName || contact.displayName || thread?.title || threadId,
       subtitle: profile.status || contact.status || 'Zalo user',
-      avatarUrl: profile.avatar || contact.avatarUrl || thread?.avatarUrl || '',
-      coverUrl: profile.cover || profile.bgavatar || '',
+      avatarUrl: profile.avatar || avatarProfile?.[threadId]?.avatar || contact.avatarUrl || thread?.avatarUrl || fullAvatar?.full_avatar || '',
+      coverUrl: profile.cover || profile.bgavatar || contact.coverUrl || '',
       phoneNumber: profile.phoneNumber || contact.phoneNumber || '',
       username: profile.username || contact.username || '',
       status: profile.status || contact.status || '',
@@ -514,7 +534,7 @@ export class ZaloWebProvider {
       zaloName: profile.zaloName || contact.zaloName || '',
       globalId: profile.globalId || contact.globalId || '',
       capabilities: {
-        call: false,
+        call: this.calls.available(this.store.read().activeAccountId),
         videoCall: false,
         leaveGroup: false,
         silentLeave: false,
@@ -522,6 +542,46 @@ export class ZaloWebProvider {
         shareGroupLink: false
       }
     };
+  }
+
+  async getProfileImageUrl(threadId, kind = 'avatar') {
+    const { api, thread, accountState } = this.getActiveThreadContext(threadId);
+    if (thread.type === 'group') {
+      const result = await api.getGroupInfo(String(threadId));
+      if ((result.removedsGroup || []).map(String).includes(String(threadId))) return '';
+      const group = result.gridInfoMap?.[threadId];
+      return kind === 'cover' ? group?.cover || group?.coverUrl || '' : group?.fullAvt || group?.avt || '';
+    }
+    const result = await api.getUserInfo(String(threadId), AvatarSize.Large);
+    const profile = result.changed_profiles?.[threadId] || accountState.contacts?.[threadId] || {};
+    if (kind === 'cover') return profile.cover || profile.bgavatar || '';
+    if (profile.avatar || profile.avatarUrl || thread.avatarUrl) return profile.avatar || profile.avatarUrl || thread.avatarUrl;
+    if (typeof api.getAvatarUrlProfile === 'function') {
+      const standard = await api.getAvatarUrlProfile(String(threadId), AvatarSize.Large).catch(() => null);
+      if (standard?.[threadId]?.avatar) return standard[threadId].avatar;
+    }
+    if (typeof api.getFullAvatar === 'function') {
+      const full = await api.getFullAvatar(String(threadId)).catch(() => null);
+      if (full?.full_avatar) return full.full_avatar;
+    }
+    return '';
+  }
+
+  async getGroupPins(threadId, { page = 1, count = 20 } = {}) {
+    const { api, thread } = this.getActiveThreadContext(threadId);
+    if (thread.type !== 'group') throw new Error('Tin ghim chỉ áp dụng cho nhóm.');
+    if (typeof api.getListBoard !== 'function') return { supported: false, items: [], nextPage: null };
+    const currentPage = Math.max(1, Math.min(100, Number(page) || 1));
+    const pageSize = Math.max(1, Math.min(50, Number(count) || 20));
+    const result = await api.getListBoard({ page: currentPage, count: pageSize }, String(threadId));
+    const boards = Array.isArray(result?.items) ? result.items : [];
+    return { supported: true, page: currentPage, nextPage: boards.length >= pageSize && currentPage < 100 ? currentPage + 1 : null,
+      items: boards.filter((item) => Number(item.boardType) === 2).map((item) => {
+        const data = item.data || {}; const params = data.params || {};
+        return { id: String(data.id || params.global_msg_id || ''), messageId: String(params.global_msg_id || ''),
+          title: String(params.title || params.text || params.content || 'Tin nhắn được ghim'),
+          senderName: String(params.senderName || ''), creatorId: String(data.creatorId || ''), createdAt: data.createTime || null };
+      }) };
   }
 
   async sendMessage({ threadId, text = '', attachments = [], attachmentMeta = [], replyToId = null, mentions = [], accountId: requestedAccountId = null }) {
@@ -779,9 +839,11 @@ export class ZaloWebProvider {
     await api.undoFriendRequest(String(userId));
     this.updateAccountState(accountId, (draft) => {
       draft.zalo.sentRequests = (draft.zalo.sentRequests || []).filter((item) => String(item.id) !== String(userId));
+      if (draft.contacts[String(userId)]) draft.contacts[String(userId)].relation = ['friend', 'blocked'].includes(draft.contacts[String(userId)].kind) ? draft.contacts[String(userId)].kind : 'stranger';
+      if (draft.threads[String(userId)]?.source === 'outgoing_request') draft.threads[String(userId)].source = 'stranger';
       return draft;
     });
-    return { ok: true };
+    return { ok: true, relation: 'stranger' };
   }
 
   async removeFriend(userId, profile = {}) {
@@ -1044,11 +1106,25 @@ export class ZaloWebProvider {
     return { ok: true, tags: nextTags };
   }
 
+  queueRealtimeIngress(accountId, ingest) {
+    const key = String(accountId);
+    const previous = this.realtimeQueues.get(key) || Promise.resolve();
+    const task = previous.catch(() => null).then(async () => {
+      // Yield between persisted ingresses so a reconnect burst cannot starve HTTP/SSE.
+      await new Promise(resolve => setImmediate(resolve));
+      return ingest();
+    });
+    this.realtimeQueues.set(key, task);
+    task.finally(() => { if (this.realtimeQueues.get(key) === task) this.realtimeQueues.delete(key); }).catch(() => null);
+    return task;
+  }
+
   attachRealtime(accountId, api = this.api) {
     if (!api?.listener || this.realtimeAttached.has(String(accountId || ''))) return;
     const bind = (eventName, handler) => {
       api.listener.on(eventName, async (payload) => {
         try {
+          const ingest = () => runWithAccount(accountId, () => handler.call(this, payload, accountId));
           // Spread a burst of non-message events over event-loop turns. Never
           // block delivery of the next event on a slow external HTTP request.
           if (eventName !== 'message') {
@@ -1057,7 +1133,8 @@ export class ZaloWebProvider {
             await turn;
             if (this.ingressTurn === turn) this.ingressTurn = null;
           }
-          await runWithAccount(accountId, () => handler.call(this, payload, accountId));
+          const result = eventName === 'message' ? await this.queueRealtimeIngress(accountId, ingest) : await ingest();
+          if (result?.duplicate) return;
           if (eventName !== 'typing') {
             await runWithAccount(accountId, () => this.deliverWebhookEvent(eventName, payload, accountId)).catch(() => null);
           }
@@ -1075,7 +1152,10 @@ export class ZaloWebProvider {
     bind('undo', this.ingestUndoEvent || (async () => {}));
     bind('friend_event', this.ingestFriendEvent || (async () => {}));
     bind('group_event', this.ingestGroupEvent || (async () => {}));
-    api.listener.start();
+    api.listener.on('error', () => console.warn('[zalo-user-server] Zalo realtime transport error'));
+    api.listener.on('connected', () => this.emit('session.updated', { accountId: String(accountId), realtime: 'connected' }));
+    api.listener.on('disconnected', () => this.emit('session.updated', { accountId: String(accountId), realtime: 'disconnected' }));
+    api.listener.start({ retryOnClose: true });
     this.realtimeAttached.add(String(accountId || ''));
   }
 
@@ -1166,6 +1246,16 @@ export class ZaloWebProvider {
     const accountInfo = await api.fetchAccountInfo();
     const resolvedAccountId = String(accountInfo?.profile?.userId || accountIdHint || `acc-${Date.now()}`);
     const displayName = accountInfo?.profile?.displayName || accountInfo?.profile?.zaloName || resolvedAccountId;
+    const previousClient = this.accountClients.get(resolvedAccountId);
+    if (previousClient && previousClient.api !== api) {
+      previousClient.api?.listener?.stop?.();
+      clearInterval(this.keepAliveTimers.get(resolvedAccountId));
+      this.keepAliveTimers.delete(resolvedAccountId);
+      this.realtimeAttached.delete(resolvedAccountId);
+      await this.calls.disconnect(resolvedAccountId);
+    }
+    const callApi = attachVoiceCallApi(api);
+    if (callApi) this.calls.register(resolvedAccountId, callApi);
     const client = { api, zalo: options.zalo || this.zalo, credentials: options.credentials || null, accountInfo };
     this.accountClients.set(resolvedAccountId, client);
     this.store.update((state) => {
@@ -1380,7 +1470,7 @@ export class ZaloWebProvider {
         const memberIds = extractGroupMemberIds(group);
         for (const memberId of memberIds) {
           const fallbackMember = (group.currentMems || []).find((item) => String(item?.id || '') === String(memberId)) || { id: memberId };
-          const profile = groupMemberProfiles[String(memberId)] || {};
+          const profile = groupMemberProfiles[String(memberId)] || groupMemberProfiles[`${memberId}_0`] || {};
           const previousContact = sourceAccountState.contacts?.[String(memberId)] || {};
           const normalizedMember = normalizeGroupMemberProfile(profile, fallbackMember, previousContact);
           if (normalizedMember.id) {
@@ -1401,7 +1491,7 @@ export class ZaloWebProvider {
           notes: previousThread.notes ?? ''
         });
         const normalizedHistory = filterMessagesToRecentWindow((groupHistories[groupId] || []).map((message) => normalizeHistoryMessage(message, accountInfo.profile.userId)).filter(Boolean));
-        const preservedHistory = normalizedHistory.length ? normalizedHistory : filterMessagesToRecentWindow(sourceAccountState.messages?.[groupId] || []);
+        const preservedHistory = mergeSyncedGroupHistory(sourceAccountState.messages?.[groupId] || [], normalizedHistory);
         replaceThreadMessages(targetState, groupId, preservedHistory, { resetUnread: true, unreadCount: 0 });
       }
 
@@ -1456,6 +1546,15 @@ export class ZaloWebProvider {
   }
 
   async ingestIncomingMessage(message, accountId = null) {
+    const id = message?.data?.msgId || message?.data?.cliMsgId;
+    const key = id ? JSON.stringify([String(accountId || this.store.read().activeAccountId || ''), String(message.threadId), String(id)]) : null;
+    if (key && this.messageClaims.has(key)) return { duplicate: true };
+    if (key) this.messageClaims.add(key);
+    try { return await this.ingestUniqueIncomingMessage(message, accountId); }
+    finally { if (key) this.messageClaims.delete(key); }
+  }
+
+  async ingestUniqueIncomingMessage(message, accountId = null) {
     const targetAccountId = String(accountId || this.store.read().activeAccountId || '');
     const accountState = this.scopedRead(targetAccountId);
     const ownId = accountState?.session?.account?.id || this.store.read().accounts?.[targetAccountId]?.userId || null;
@@ -1474,7 +1573,17 @@ export class ZaloWebProvider {
     const normalizedContent = normalizeMessagePayload(message.data.content, message.data.msgType);
 
     const counterpartId = !isGroup && ownId && senderId === String(ownId) ? threadId : senderId;
-    await this.ensureThreadMetadata({ threadId, senderId: counterpartId, isGroup }, targetAccountId);
+    const existingMessages = accountState?.messages?.[threadId] || [];
+    if (existingMessages.some((item) => String(item.id) === String(message.data.msgId || message.data.cliMsgId))) return { duplicate: true };
+    await this.ensureThreadMetadata({ threadId, senderId: counterpartId, isGroup }, targetAccountId).catch(() => null);
+    // A profile lookup failure must not discard an authenticated inbound message.
+    if (!this.scopedRead(targetAccountId)?.threads?.[threadId]) {
+      this.updateAccountState(targetAccountId, (draft) => {
+        upsertThread(draft, { id: threadId, type: isGroup ? 'group' : 'direct', title: threadId,
+          participantIds: [counterpartId], source: 'inbound' });
+        return draft;
+      });
+    }
 
     const payload = {
       accountId: targetAccountId,
@@ -1632,6 +1741,10 @@ export class ZaloWebProvider {
         upsertContact(draft, { ...existing, ...baseProfile, id: counterpartId, kind: existing.kind === 'friend' ? 'friend' : 'stranger' });
         if (draft.threads[counterpartId] && draft.threads[counterpartId].source === 'blocked') draft.threads[counterpartId].source = 'stranger';
       }
+      const contact = draft.contacts[counterpartId];
+      if (contact) contact.relation = ['friend', 'blocked'].includes(contact.kind) ? contact.kind
+        : (draft.zalo.sentRequests || []).some(item => String(item.id) === counterpartId) ? 'outgoing_request'
+        : (draft.zalo.incomingRequests || []).some(item => String(item.id) === counterpartId) ? 'incoming_request' : 'stranger';
       return draft;
     });
 
@@ -1698,7 +1811,7 @@ export class ZaloWebProvider {
     const targetId = String(userId || '').trim();
     if (!targetId) return;
     const state = this.scopedRead(targetAccountId);
-    if (state?.threads?.[targetId]) return;
+    if (state?.threads?.[targetId]) return { created: false };
     const api = this.getAccountApi(targetAccountId);
     if (!api) return;
 
@@ -1707,10 +1820,13 @@ export class ZaloWebProvider {
     const existing = state?.contacts?.[targetId] || {};
     const normalized = user
       ? normalizeUser(user, user.isFr ? 'friend' : 'stranger', targetId)
-      : (existing.id ? existing : null);
+      : (existing.id ? existing : this.getDiscoveredUser(targetAccountId, targetId));
     if (!normalized) return;
 
+    let created = false;
     this.updateAccountState(targetAccountId, (draft) => {
+      if (draft.threads[targetId]) return draft;
+      created = true;
       upsertContact(draft, { ...existing, ...normalized, id: targetId, kind: normalized.kind || existing.kind || 'stranger' });
       upsertThread(draft, {
         id: targetId,
@@ -1722,6 +1838,7 @@ export class ZaloWebProvider {
       });
       return draft;
     });
+    return { created };
   }
 
   startKeepAlive(accountId, api = this.api) {
@@ -1798,6 +1915,7 @@ export class ZaloWebProvider {
     if (requestAccountContext.getStore()) return withoutAccountContext(() => this.logoutAccount(accountId));
     const key = String(accountId || this.store.read().activeAccountId || '').trim();
     if (!key) throw new Error('Thiếu accountId');
+    await this.calls.disconnect(key);
     const client = this.accountClients.get(key);
     client?.api?.listener?.stop?.();
     const timer = this.keepAliveTimers.get(key);
@@ -1952,7 +2070,7 @@ export class ZaloWebProvider {
       }
     };
 
-    return this.chatbotBridge.deliver(body, {
+    return this.chatbotBridge.deliver(appendAiChat(body, thread), {
       accountId: targetAccountId,
       isOutgoing: Boolean(normalized.isOutgoing),
       isGroup
@@ -1989,7 +2107,8 @@ export class ZaloWebProvider {
     if (eventName === 'message' && body?.messageData?.album?.groupId) {
       return this.queueAlbumWebhookDelivery({ accountId, threadId: body.messageData.threadId, groupId: body.messageData.album.groupId });
     }
-    return this.sendWebhookBody(body, integration);
+    const thread = state.accountStateById?.[String(accountId).trim()]?.threads?.[String(normalizedPayload?.threadId || payload?.threadId || '')];
+    return this.sendWebhookBody(appendAiChat(body, thread), integration);
   }
 
   async queueAlbumWebhookDelivery({ accountId, threadId, groupId }) {
@@ -2004,7 +2123,8 @@ export class ZaloWebProvider {
         const account = state.accounts?.[String(accountId || '')] || null;
         const body = buildAlbumWebhookEnvelope(state, accountId, threadId, groupId, account);
         if (!body) return;
-        await this.sendWebhookBody(body, integration);
+        const thread = getAccountScopedState(state, accountId)?.threads?.[String(threadId)];
+        await this.sendWebhookBody(appendAiChat(body, thread), integration);
       } catch (error) {
         console.error('[zalo-user-server] album webhook delivery failed', error);
       }
@@ -2081,6 +2201,11 @@ function sanitizeDirectThreadMessages(messages, ownUserId, threadId) {
     if (!senderId) return false;
     return senderId === String(ownUserId || '') || senderId === String(threadId || '');
   }));
+}
+
+export function mergeSyncedGroupHistory(previous, incoming) {
+  const combined = [...filterMessagesToRecentWindow(previous), ...filterMessagesToRecentWindow(incoming)];
+  return [...new Map(combined.map((message) => [message.id || `${message.threadId}:${message.senderId}:${message.raw?.msgId || message.createdAt}:${message.text || ''}`, message])).values()];
 }
 
 function filterMessagesToRecentWindow(messages, now = Date.now()) {

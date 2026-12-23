@@ -5,6 +5,7 @@
   "description": "Private self-hosted Zalo user server scaffold for multi-operator inbox",
   "type": "module",
   "scripts": {
+    "test:compat-multipart": "node --test test/compat-multipart.test.mjs",
     "test:account-isolation": "node scripts/test-account-isolation.mjs",
     "start": "node src/server.js",
     "dev": "node --watch src/server.js",
@@ -23,9 +24,12 @@
     "node": ">=20"
   },
   "dependencies": {
+    "@fastify/busboy": "3.2.2",
+    "@softtynet/zca-js": "2.3.12",
     "better-sqlite3": "^11.10.0",
     "pg": "^8.20.0",
+    "ws": "8.21.0",
     "xlsx": "^0.18.5",
-    "zca-js": "^2.1.2"
+    "zca-js": "2.2.0"
   }
 }

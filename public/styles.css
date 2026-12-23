@@ -7870,3 +7870,8 @@ img.avatar-image {
 }
 #chat-view:not([hidden]) { flex-direction: column; }
 #utility-view:not([hidden]) { flex-direction: column; }
+
+body #chat-ai-quickbar,
+body [data-role="thread-ai-toggle"] {
+  display: none !important;
+}
